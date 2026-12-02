@@ -69,28 +69,27 @@ class ChecksumAccumulatorTest {
     }
 
     @Test
-    fun `first track skips first 2939 samples, includes from sample 2940 onwards`() {
+    fun `first track skips first 2940 samples, includes from sample 2941 onwards`() {
         val totalSamples = 10000L
 
-        // Feed exactly 2940 samples. With the correct spec (>=), the sample AT position 2940
-        // is included. With the wrong > boundary it would be excluded.
-        val pcmData = ByteArray(2940 * 4)
-        // Set only the last sample (position 2940) to a known non-zero value.
-        // All previous samples (positions 1..2939) are zero and will be skipped anyway.
-        val lastSampleValue = 0x00000001L
-        pcmData[2939 * 4 + 0] = 0x01
-        pcmData[2939 * 4 + 1] = 0x00
-        pcmData[2939 * 4 + 2] = 0x00
-        pcmData[2939 * 4 + 3] = 0x00
+        // Feed 2940 samples with sample 2940 non-zero: all 2940 samples (1..2940) must be skipped.
+        val skippedData = ByteArray(2940 * 4)
+        val sampleValue = 0x00000001L
+        skippedData[2939 * 4 + 0] = 0x01
 
         val accumulator = ChecksumAccumulator(totalSamples, isFirstTrack = true, isLastTrack = false)
-        accumulator.accumulate(pcmData)
+        accumulator.accumulate(skippedData)
+        assertEquals(0L, accumulator.ripChecksumV1)
+
+        // Feed sample 2941: this is the first included sample on track 1.
+        val includedData = byteArrayOf(0x01, 0x00, 0x00, 0x00)
+        accumulator.accumulate(includedData)
 
         val checksums = accumulator.finalise()
 
-        // Sample at position 2940 should be included: V1 = value * 2940 = 1 * 2940 = 2940
-        val expectedV1 = (lastSampleValue * 2940L) and 0xFFFFFFFFL
-        val calc = lastSampleValue * 2940L
+        // Sample at position 2941 should be included: V1 = value * 2941 = 1 * 2941 = 2941
+        val expectedV1 = (sampleValue * 2941L) and 0xFFFFFFFFL
+        val calc = sampleValue * 2941L
         val expectedV2 = ((calc and 0xFFFFFFFFL) + ((calc ushr 32) and 0xFFFFFFFFL)) and 0xFFFFFFFFL
 
         assertEquals(expectedV1, checksums.first)

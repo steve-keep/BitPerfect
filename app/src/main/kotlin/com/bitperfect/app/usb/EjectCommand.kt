@@ -7,8 +7,8 @@ import java.nio.ByteOrder
 
 class EjectCommand(
     private val transport: UsbTransport,
-    private val outEndpoint: UsbEndpoint,
-    private val inEndpoint: UsbEndpoint
+    private val outEndpoint: UsbEndpoint?,
+    private val inEndpoint: UsbEndpoint?
 ) {
     fun execute(): Boolean {
         val tag = transport.nextTag()
@@ -31,7 +31,7 @@ class EjectCommand(
         buffer.put(0)                // Control
 
         // Send CBW
-        var transferred = transport.bulkTransfer(outEndpoint, cbw, cbw.size, 5000)
+        var transferred = transport.transferOut(outEndpoint, cbw, cbw.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to send CBW for EJECT")
             return false
@@ -41,7 +41,7 @@ class EjectCommand(
 
         // Read CSW (Command Status Wrapper)
         val csw = ByteArray(13)
-        transferred = transport.bulkTransfer(inEndpoint, csw, csw.size, 5000)
+        transferred = transport.transferIn(inEndpoint, csw, csw.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to read CSW for EJECT")
             return false
@@ -52,6 +52,11 @@ class EjectCommand(
         val cswSignature = cswBuffer.getInt(0)
         if (cswSignature != CSW_SIGNATURE) {
             AppLogger.e(TAG, "Invalid CSW signature for EJECT")
+            return false
+        }
+        val cswTag = cswBuffer.getInt(4)
+        if (cswTag != tag) {
+            AppLogger.e(TAG, "CSW tag mismatch for EJECT: expected $tag, got $cswTag")
             return false
         }
         val status = csw[12]

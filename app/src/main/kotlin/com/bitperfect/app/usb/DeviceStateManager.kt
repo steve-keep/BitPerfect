@@ -2,9 +2,17 @@ package com.bitperfect.app.usb
 
 import android.content.Context
 import android.hardware.usb.UsbEndpoint
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import com.bitperfect.plugin.usbdac.UsbDacState
 import com.bitperfect.plugin.usbdac.UsbAudioDacDetector
+
+data class VirtualDriveState(
+    val enabled: Boolean = false,
+    val selectedPreset: VirtualDiscPreset = VirtualDiscPreset.KYUSS_BLUES_FOR_THE_RED_SUN,
+    val simulateTransientJitter: Boolean = false
+)
 
 object DeviceStateManager {
     private var usbDriveDetector: UsbDriveDetector? = null
@@ -15,6 +23,9 @@ object DeviceStateManager {
 
     lateinit var dacState: StateFlow<UsbDacState>
         private set
+
+    private val _virtualDriveState = MutableStateFlow(VirtualDriveState())
+    val virtualDriveState: StateFlow<VirtualDriveState> = _virtualDriveState.asStateFlow()
 
     fun initialize(context: Context) {
         if (usbDriveDetector == null) {
@@ -56,10 +67,47 @@ object DeviceStateManager {
         usbDriveDetector?.resumePolling()
     }
 
+    fun setVirtualDriveEnabled(enabled: Boolean) {
+        val current = _virtualDriveState.value
+        _virtualDriveState.value = current.copy(enabled = enabled)
+        if (enabled) {
+            usbDriveDetector?.attachVirtualDrive(
+                preset = current.selectedPreset,
+                simulateSpinUp = true,
+                simulateTransientJitter = current.simulateTransientJitter
+            )
+        } else {
+            usbDriveDetector?.detachVirtualDrive()
+        }
+    }
+
+    fun selectVirtualDiscPreset(preset: VirtualDiscPreset) {
+        val current = _virtualDriveState.value
+        _virtualDriveState.value = current.copy(selectedPreset = preset)
+        if (current.enabled) {
+            usbDriveDetector?.swapVirtualDisc(preset)
+        }
+    }
+
+    fun setVirtualJitterEnabled(enabled: Boolean) {
+        val current = _virtualDriveState.value
+        _virtualDriveState.value = current.copy(simulateTransientJitter = enabled)
+        usbDriveDetector?.setVirtualJitterSimulation(enabled)
+    }
+
+    fun reloadVirtualTray() {
+        if (_virtualDriveState.value.enabled) {
+            usbDriveDetector?.reloadVirtualTray()
+        }
+    }
+
     fun ejectDrive(): Boolean {
         val transport = getTransport() ?: return false
-        val outEndpoint = getOutEndpoint() ?: return false
-        val inEndpoint = getInEndpoint() ?: return false
+        val outEndpoint = getOutEndpoint()
+        val inEndpoint = getInEndpoint()
+        if (transport !is VirtualEndpointlessTransport && (outEndpoint == null || inEndpoint == null)) {
+            return false
+        }
         usbDriveDetector?.setEjectingState()
         pausePolling()
         var result = false

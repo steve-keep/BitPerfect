@@ -23,6 +23,7 @@ class FlacEncoder(
     private var isConfigured = false
     internal var hasWrittenHeader = !writeHeader
     private var presentationTimeUs = 0L
+    private val bufferInfo = MediaCodec.BufferInfo()
 
     fun start() {
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_FLAC, sampleRate, channelCount)
@@ -70,7 +71,6 @@ class FlacEncoder(
     }
 
     private fun drainEncoder(codec: MediaCodec) {
-        val bufferInfo = MediaCodec.BufferInfo()
         while (true) {
             val outputBufferIndex = codec.dequeueOutputBuffer(bufferInfo, 10000)
             if (outputBufferIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {

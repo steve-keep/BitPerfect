@@ -35,6 +35,9 @@ import com.bitperfect.app.ripping.profiler.DefaultAtomicReadProfiler
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,6 +45,8 @@ import kotlinx.coroutines.withContext
 
 import java.io.ByteArrayOutputStream
 import java.io.BufferedOutputStream
+import java.io.BufferedWriter
+import java.io.OutputStreamWriter
 
 import com.bitperfect.core.utils.computeAccurateRipDiscId
 import com.bitperfect.core.utils.computeMusicBrainzDiscId
@@ -152,6 +157,8 @@ class RipManager(
     private val alignmentValidator = SampleAlignmentValidator()
 
     private var albumDir: DocumentFile? = null
+    private var cachedJsonlFile: DocumentFile? = null
+    private var cachedJsonlEntries: MutableList<JSONObject>? = null
 
     private val trackQueue = java.util.concurrent.ConcurrentLinkedQueue(initialTracks)
 
@@ -234,7 +241,7 @@ internal fun writeTrackFile(
             ?: return WriteTrackResult.Failed("openOutputStream returned null for ${destFile.name}")
         outputStream = java.io.BufferedOutputStream(rawStream, 1024 * 1024)
         outputStream.write(metadataBytes)
-        tempFile.inputStream().use { it.copyTo(outputStream) }
+        tempFile.inputStream().use { it.copyTo(outputStream, 256 * 1024) }
         outputStream.flush()
         WriteTrackResult.Success
     } catch (e: Exception) {
@@ -336,7 +343,6 @@ internal suspend fun ripTrack(
                 )
                 val fastPathEvaluator = com.bitperfect.app.ripping.paranoia.fastpath.FastPathEvaluator()
                 val streamingBehaviorAnalyzer = com.bitperfect.app.ripping.streaming.DefaultStreamingBehaviorAnalyzer()
-                val streamingReads = mutableListOf<com.bitperfect.app.ripping.streaming.SequentialReadTelemetry>()
 
                 var wasPreviousReadRecovery = false
 
@@ -358,37 +364,41 @@ internal suspend fun ripTrack(
                 }
 
                 var isFirstSector = true
-
-                if (overreadBuffer != null) {
-                    encoder.encode(overreadBuffer!!)
-                    checksumAccumulator.accumulate(overreadBuffer!!)
-                    analyser.feed(overreadBuffer!!)
-                    sectorsRead = 1
-                    isFirstSector = false
-                }
-
                 val effectiveTotalSectors = lastReadableLba - firstLba + 1
-
                 val expectedTotalSectors = if (isLastTrack) totalSectors - config.tocOffset else totalSectors
                 val missingStartSectors = expectedTotalSectors - effectiveTotalSectors
 
-                if (missingStartSectors > 0) {
-                    AppLogger.w("RipManager", "Prepending $missingStartSectors sectors of silence due to LBA clamp")
-                    val silenceBytes = ByteArray(missingStartSectors * 2352)
+                val pcmChannel = Channel<ByteArray>(capacity = 4)
 
-                    val missingStartSectors = if (firstLba < 0) -firstLba else 0
-                    val trimmedSilence = if (isFirstSector && config.skipBytes > 0) {
-                        silenceBytes.copyOfRange(config.skipBytes, silenceBytes.size)
-                    } else {
-                        silenceBytes
+                val earlyResult: TrackRipResult? = coroutineScope {
+                    val consumerJob = launch(Dispatchers.Default) {
+                        for (chunk in pcmChannel) {
+                            encoder.encode(chunk)
+                            checksumAccumulator.accumulate(chunk)
+                            analyser.feed(chunk)
+                        }
                     }
 
-                    encoder.encode(trimmedSilence)
-                    checksumAccumulator.accumulate(trimmedSilence)
-                    analyser.feed(trimmedSilence)
+                    try {
+                        if (overreadBuffer != null) {
+                            pcmChannel.send(overreadBuffer!!)
+                            sectorsRead = 1
+                            isFirstSector = false
+                        }
 
-                    isFirstSector = false // Ensure the physical read loop doesn't trim again
-                }
+                        if (missingStartSectors > 0) {
+                            AppLogger.w("RipManager", "Prepending $missingStartSectors sectors of silence due to LBA clamp")
+                            val silenceBytes = ByteArray(missingStartSectors * 2352)
+
+                            val trimmedSilence = if (isFirstSector && config.skipBytes > 0) {
+                                silenceBytes.copyOfRange(config.skipBytes, silenceBytes.size)
+                            } else {
+                                silenceBytes
+                            }
+
+                            pcmChannel.send(trimmedSilence)
+                            isFirstSector = false // Ensure the physical read loop doesn't trim again
+                        }
 
 
                 while (sectorsRead < effectiveTotalSectors && !isCancelled()) {
@@ -762,25 +772,27 @@ internal suspend fun ripTrack(
 
                         if (committedPcm != null && committedPcm.isNotEmpty()) {
                             val trimmed = if (isFirstSector && config.skipBytes > 0) committedPcm.copyOfRange(config.skipBytes, committedPcm.size) else committedPcm
-                            encoder.encode(trimmed)
-                            checksumAccumulator.accumulate(trimmed)
-                            analyser.feed(trimmed)
+                            pcmChannel.send(trimmed)
                             lastCommittedPcm = committedPcm
                             isFirstSector = false
                         }
 
-
-                        val dynamicAdvance = currentChunk.pcm.size / 2352 - overlapVerifier.overlapSizeBytes / 2352
-                        val isFinalChunk = (sectorsRead + dynamicAdvance) >= effectiveTotalSectors || currentChunk.pcm.size / 2352 < config.chunkSize
+                        val chunkSectors = currentChunk.pcm.size / 2352
+                        val overlapSectors = overlapVerifier.overlapSizeBytes / 2352
+                        val dynamicAdvance = maxOf(0, chunkSectors - overlapSectors)
+                        val reachedTrackEnd = (currentChunk.endLba - firstLba) >= effectiveTotalSectors
+                        val isShortRead = sectorsActuallyRead < sectorsToRead
+                        val isFinalChunk = reachedTrackEnd ||
+                            isShortRead ||
+                            (sectorsRead + dynamicAdvance) >= effectiveTotalSectors ||
+                            dynamicAdvance == 0
 
                         if (isFinalChunk) {
                             if (pendingChunk != null) {
                                 val finalCommitted = overlapVerifier.commitVerifiedAudio(pendingChunk!!, isFinal = true)
                                 if (finalCommitted.isNotEmpty()) {
                                     val trimmed = if (isFirstSector && config.skipBytes > 0) finalCommitted.copyOfRange(config.skipBytes, finalCommitted.size) else finalCommitted
-                                    encoder.encode(trimmed)
-                                    checksumAccumulator.accumulate(trimmed)
-                                    analyser.feed(trimmed)
+                                    pcmChannel.send(trimmed)
                                     lastCommittedPcm = finalCommitted
                                     isFirstSector = false
                                 }
@@ -788,7 +800,7 @@ internal suspend fun ripTrack(
                             }
                             sectorsRead += sectorsActuallyRead
                         } else {
-                            advanceSize = currentChunk.pcm.size / 2352 - overlapVerifier.overlapSizeBytes / 2352
+                            advanceSize = dynamicAdvance
                             sectorsRead += advanceSize
                         }
                     } else {
@@ -801,7 +813,7 @@ internal suspend fun ripTrack(
                                 "${String.format("%.1f", sectorsRead * 100.0 / effectiveTotalSectors)}%)"
                         ))
                         if (DeviceStateManager.driveStatus.value !is DriveStatus.DiscReady) {
-                            return TrackRipResult.Failed("Disc removed or drive not ready during rip")
+                            return@coroutineScope TrackRipResult.Failed("Disc removed or drive not ready during rip")
                         }
 
                         val newConfidence = confidenceEvaluator.aggregateTrackConfidence(currentConfidence, RipConfidence.DAMAGED)
@@ -832,40 +844,50 @@ internal suspend fun ripTrack(
                     onProgress(sectorsRead.toFloat() / effectiveTotalSectors, currentConfidence, currentSuspiciousRegions)
                 }
 
-                if (isCancelled()) {
-                    return TrackRipResult.Cancelled
-                }
-
-                if (config.sampleOffset > 0) {
-                    if (!isLastTrack) {
-                        val overreadPcm = session.readSectors(lbaStart + totalSectors - toc.pregapOffset, 1)
-                        if (overreadPcm == null) {
-                            if (DeviceStateManager.driveStatus.value !is DriveStatus.DiscReady) {
-                                return TrackRipResult.Failed("Disc removed or drive not ready during rip")
-                            }
-                            throw java.io.IOException("Failed to read overshoot sector ${lbaStart + totalSectors - toc.pregapOffset} after 3 attempts") // see UsbReadSession.MAX_RETRIES
+                        if (isCancelled()) {
+                            return@coroutineScope TrackRipResult.Cancelled
                         }
-                        val toFeed = overreadPcm.copyOfRange(0, config.skipBytes)
-                        encoder.encode(toFeed)
-                        checksumAccumulator.accumulate(toFeed)
-                        analyser.feed(toFeed)
-                        overreadBuffer = overreadPcm.copyOfRange(config.skipBytes, overreadPcm.size)
-                    } else {
-                        val silence = ByteArray(config.skipBytes)
-                        encoder.encode(silence)
-                        checksumAccumulator.accumulate(silence)
-                        analyser.feed(silence)
-                        overreadBuffer = null
+
+                        if (config.sampleOffset > 0) {
+                            if (!isLastTrack) {
+                                val overreadPcm = session.readSectors(lbaStart + totalSectors - toc.pregapOffset, 1)
+                                if (overreadPcm == null) {
+                                    if (DeviceStateManager.driveStatus.value !is DriveStatus.DiscReady) {
+                                        return@coroutineScope TrackRipResult.Failed("Disc removed or drive not ready during rip")
+                                    }
+                                    throw java.io.IOException("Failed to read overshoot sector ${lbaStart + totalSectors - toc.pregapOffset} after 3 attempts") // see UsbReadSession.MAX_RETRIES
+                                }
+                                val toFeed = overreadPcm.copyOfRange(0, config.skipBytes)
+                                pcmChannel.send(toFeed)
+                                overreadBuffer = overreadPcm.copyOfRange(config.skipBytes, overreadPcm.size)
+                            } else {
+                                val silence = ByteArray(config.skipBytes)
+                                pcmChannel.send(silence)
+                                overreadBuffer = null
+                            }
+                        } else {
+                            overreadBuffer = null
+                        }
+
+                        if (isLastTrack && config.tocOffset > 0) {
+                            val silence = ByteArray(config.tocOffset * 2352)
+                            pcmChannel.send(silence)
+                        }
+
+                        pcmChannel.close()
+                        consumerJob.join()
+                        null
+                    } finally {
+                        pcmChannel.close()
+                        if (consumerJob.isActive) {
+                            pcmChannel.cancel()
+                            consumerJob.cancelAndJoin()
+                        }
                     }
-                } else {
-                    overreadBuffer = null
                 }
 
-                if (isLastTrack && config.tocOffset > 0) {
-                    val silence = ByteArray(config.tocOffset * 2352)
-                    encoder.encode(silence)
-                    checksumAccumulator.accumulate(silence)
-                    analyser.feed(silence)
+                if (earlyResult != null) {
+                    return earlyResult
                 }
 
                 val finalTrackValidation = alignmentValidator.validateFinalTrack(
@@ -1065,7 +1087,7 @@ internal suspend fun ripTrack(
         val transport = DeviceStateManager.getTransport()
         val outEndpoint = DeviceStateManager.getOutEndpoint()
         val inEndpoint = DeviceStateManager.getInEndpoint()
-        if (transport != null && outEndpoint != null && inEndpoint != null) {
+        if (transport != null && (transport is VirtualEndpointlessTransport || (outEndpoint != null && inEndpoint != null))) {
             speedCmd = SetCdSpeedCommand(transport, outEndpoint, inEndpoint)
             val ok = speedCmd.execute(DriveSpeed.SPEED_4X)
             AppLogger.i("RipManager", "Drive speed set to 4× (705 KB/s): success=$ok")
@@ -1149,16 +1171,27 @@ internal suspend fun ripTrack(
         val accurateRipUrl = AccurateRipService().getAccurateRipUrl(toc)
 
         var overreadBuffer: ByteArray? = null
+        var lastRippedTrackNumber: Int? = null
+        cachedJsonlFile = null
+        cachedJsonlEntries = null
 
         while (trackQueue.isNotEmpty()) {
             if (isCancelled) break
 
             val trackNumber = trackQueue.poll() ?: break
 
+            // Clear overread buffer if tracks are not strictly consecutive (e.g. re-queued/skipped track)
+            if (lastRippedTrackNumber != null && trackNumber != lastRippedTrackNumber + 1) {
+                overreadBuffer = null
+            }
+
             val trackStartTimeMs = android.os.SystemClock.elapsedRealtime()
 
             val i = trackNumber - 1
-            if (i < 0 || i >= toc.tracks.size) continue
+            if (i < 0 || i >= toc.tracks.size) {
+                overreadBuffer = null
+                continue
+            }
 
             val entry = toc.tracks[i]
             val trackTitle = metadata.trackTitles.getOrNull(i) ?: "Track $trackNumber"
@@ -1243,8 +1276,15 @@ internal suspend fun ripTrack(
             )
 
             when (ripResult) {
-                is TrackRipResult.Cancelled -> break
+                is TrackRipResult.Cancelled -> {
+                    destFile.delete()
+                    overreadBuffer = null
+                    break
+                }
                 is TrackRipResult.Failed -> {
+                    destFile.delete()
+                    overreadBuffer = null
+                    lastRippedTrackNumber = null
                     updateTrackState(
                         trackNumber = trackNumber,
                         status = RipStatus.ERROR,
@@ -1262,6 +1302,7 @@ internal suspend fun ripTrack(
                 }
                 is TrackRipResult.Success -> {
                     overreadBuffer = ripResult.overreadBuffer
+                    lastRippedTrackNumber = trackNumber
                     val sectorsRead = ripResult.sectorsRead
                     val missingStartSectors = ripResult.missingStartSectors
                     allStreamingReads.addAll(ripResult.streamingReads)
@@ -1430,28 +1471,31 @@ internal suspend fun ripTrack(
     private fun writeAccurateRipJsonl(albumDir: DocumentFile?, state: TrackRipState, totalTracks: Int) {
         val dir = albumDir ?: return
         try {
-            var file = dir.findFile("BitPerfect.jsonl")
-            val existingLines = mutableListOf<JSONObject>()
-
-            if (file != null) {
-                context.contentResolver.openInputStream(file.uri)?.use { inputStream ->
-                    BufferedReader(InputStreamReader(inputStream)).use { reader ->
-                        reader.forEachLine { line ->
-                            if (line.isNotBlank()) {
-                                try {
-                                    existingLines.add(JSONObject(line))
-                                } catch (e: Exception) {
-                                    // Ignore malformed lines
+            var file = cachedJsonlFile ?: dir.findFile("BitPerfect.jsonl")
+            val existingLines = cachedJsonlEntries ?: mutableListOf<JSONObject>().also { list ->
+                if (file != null) {
+                    context.contentResolver.openInputStream(file.uri)?.use { inputStream ->
+                        BufferedReader(InputStreamReader(inputStream)).use { reader ->
+                            reader.forEachLine { line ->
+                                if (line.isNotBlank()) {
+                                    try {
+                                        list.add(JSONObject(line))
+                                    } catch (e: Exception) {
+                                        // Ignore malformed lines
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            } else {
-                file = dir.createFile("application/jsonl", "BitPerfect.jsonl")
+                cachedJsonlEntries = list
             }
 
+            if (file == null) {
+                file = dir.createFile("application/jsonl", "BitPerfect.jsonl")
+            }
             if (file == null) return
+            cachedJsonlFile = file
 
             val isVerified = state.status == RipStatus.SUCCESS
             val checksumMatched = state.status == RipStatus.SUCCESS
@@ -1485,8 +1529,11 @@ internal suspend fun ripTrack(
             existingLines.add(newEntry)
 
             context.contentResolver.openOutputStream(file.uri, "wt")?.use { outputStream ->
-                existingLines.forEach { obj ->
-                    outputStream.write((obj.toString() + "\n").toByteArray(Charsets.UTF_8))
+                BufferedWriter(OutputStreamWriter(outputStream, Charsets.UTF_8)).use { writer ->
+                    existingLines.forEach { obj ->
+                        writer.write(obj.toString())
+                        writer.newLine()
+                    }
                 }
             }
             MediaScannerHelper.scanSafUri(context, file.uri)

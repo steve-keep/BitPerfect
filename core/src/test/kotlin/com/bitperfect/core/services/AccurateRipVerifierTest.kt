@@ -290,9 +290,9 @@ class AccurateRipVerifierTest {
             isFirstTrack = true, isLastTrack = true
         )
 
-        // Expected partial sum: sum of i for i in 2940..5880
+        // Expected partial sum: sum of i for i in 2941..5880 (first 2940 samples 1..2940 excluded)
         var expectedSum = 0L
-        for (i in 2940L..5880L) {
+        for (i in 2941L..5880L) {
             expectedSum += i * 1L
         }
 

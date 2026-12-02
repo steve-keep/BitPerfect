@@ -30,7 +30,7 @@ class DriftFocusedRereadStrategy(
         readChunk: suspend (lba: Int, sectors: Int) -> VerifiedChunk?
     ): VerifiedChunk? {
         val window = getRecoveryWindow(failedChunk)
-        AppLogger.d("DriftFocusedRereadStrategy", "[US-021] Drift-focused recovery. WindowSize=\${window.sectorCount} sectors around overlap")
+        AppLogger.d("DriftFocusedRereadStrategy", "[US-021] Drift-focused recovery. WindowSize=${window.sectorCount} sectors around overlap")
         return readChunk(window.startLba, window.sectorCount)
     }
 }

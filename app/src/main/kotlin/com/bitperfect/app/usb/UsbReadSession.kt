@@ -54,9 +54,11 @@ class UsbReadSession private constructor(
             val transport = DeviceStateManager.getTransport()
                 ?: throw IllegalStateException("USB transport not available")
             val outEndpoint = DeviceStateManager.getOutEndpoint()
-                ?: throw IllegalStateException("USB out-endpoint not available")
             val inEndpoint = DeviceStateManager.getInEndpoint()
-                ?: throw IllegalStateException("USB in-endpoint not available")
+            if (transport !is VirtualEndpointlessTransport) {
+                if (outEndpoint == null) throw IllegalStateException("USB out-endpoint not available")
+                if (inEndpoint == null) throw IllegalStateException("USB in-endpoint not available")
+            }
 
             DeviceStateManager.pausePolling()
             AppLogger.d(TAG, "Session opened, polling paused")

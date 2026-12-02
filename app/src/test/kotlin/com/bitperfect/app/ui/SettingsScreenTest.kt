@@ -56,26 +56,73 @@ class SettingsScreenTest {
         val driveStatusFlow = kotlinx.coroutines.flow.MutableStateFlow<com.bitperfect.app.usb.DriveStatus>(
             com.bitperfect.app.usb.DriveStatus.DiscReady(driveInfo, com.bitperfect.core.models.DiscToc(listOf(com.bitperfect.core.models.TocEntry(1, 0)), 100))
         )
+        val driveStatusField = try {
+            com.bitperfect.app.usb.DeviceStateManager::class.java.getDeclaredField("driveStatus").apply {
+                isAccessible = true
+            }
+        } catch (e: Exception) { null }
+        val originalDriveStatusFlow = try {
+            driveStatusField?.get(com.bitperfect.app.usb.DeviceStateManager)
+        } catch (e: Exception) { null }
+
         try {
-            val field = com.bitperfect.app.usb.DeviceStateManager::class.java.getDeclaredField("driveStatus")
-            field.isAccessible = true
-            field.set(com.bitperfect.app.usb.DeviceStateManager, driveStatusFlow)
-        } catch (e: Exception) {}
+            try {
+                driveStatusField?.set(com.bitperfect.app.usb.DeviceStateManager, driveStatusFlow)
+            } catch (e: Exception) {}
+
+            val mockViewModel = org.mockito.Mockito.mock(AppViewModel::class.java)
+            org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(driveStatusFlow)
+            org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow("http://example.com/cover.jpg"))
+            org.mockito.Mockito.`when`(mockViewModel.ripStates).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(emptyMap()))
+            org.mockito.Mockito.`when`(mockViewModel.discMetadata).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+            val settingsManager = SettingsManager(application)
+            val driveOffsetRepository = DriveOffsetRepository(application)
+
+            val offsetsFlow = kotlinx.coroutines.flow.MutableStateFlow<List<com.bitperfect.core.models.DriveOffset>?>(
+                listOf(com.bitperfect.core.models.DriveOffset("VendorX ProductY", "VendorX", "ProductY", null, 0, 0))
+            )
+            val offsetField = DriveOffsetRepository::class.java.getDeclaredField("_offsets")
+            offsetField.isAccessible = true
+            offsetField.set(driveOffsetRepository, offsetsFlow)
+
+            composeTestRule.setContent {
+                SettingsScreen(
+                    settingsManager = settingsManager,
+                    driveOffsetRepository = driveOffsetRepository,
+                    viewModel = mockViewModel,
+                    onCalibrateOffsetClick = {}
+                )
+            }
+
+            composeTestRule.waitForIdle()
+            composeTestRule.mainClock.advanceTimeBy(2000)
+
+            driveStatusFlow.value = com.bitperfect.app.usb.DriveStatus.DiscReady(driveInfo, null)
+            composeTestRule.waitForIdle()
+            composeTestRule.mainClock.advanceTimeBy(100)
+        } finally {
+            try {
+                if (originalDriveStatusFlow != null) {
+                    driveStatusField?.set(com.bitperfect.app.usb.DeviceStateManager, originalDriveStatusFlow)
+                }
+            } catch (e: Exception) {}
+        }
+    }
+
+    @Test
+    fun verifyDebugVirtualDriveSectionRendersAndToggles() {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        com.bitperfect.app.usb.DeviceStateManager.initialize(application)
+        com.bitperfect.app.usb.DeviceStateManager.setVirtualDriveEnabled(false)
 
         val mockViewModel = org.mockito.Mockito.mock(AppViewModel::class.java)
-        org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(driveStatusFlow)
-        org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow("http://example.com/cover.jpg"))
-        org.mockito.Mockito.`when`(mockViewModel.ripStates).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(emptyMap()))
+        org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(
+            kotlinx.coroutines.flow.MutableStateFlow(com.bitperfect.app.usb.DriveStatus.NoDrive)
+        )
+        org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
         org.mockito.Mockito.`when`(mockViewModel.discMetadata).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
         val settingsManager = SettingsManager(application)
         val driveOffsetRepository = DriveOffsetRepository(application)
-
-        val offsetsFlow = kotlinx.coroutines.flow.MutableStateFlow<List<com.bitperfect.core.models.DriveOffset>?>(
-            listOf(com.bitperfect.core.models.DriveOffset("VendorX ProductY", "VendorX", "ProductY", null, 0, 0))
-        )
-        val offsetField = DriveOffsetRepository::class.java.getDeclaredField("_offsets")
-        offsetField.isAccessible = true
-        offsetField.set(driveOffsetRepository, offsetsFlow)
 
         composeTestRule.setContent {
             SettingsScreen(
@@ -86,30 +133,58 @@ class SettingsScreenTest {
             )
         }
 
+        val toggle = composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("virtual_drive_toggle"))
+        toggle.performScrollTo()
+        toggle.assertIsDisplayed()
+        toggle.performClick()
         composeTestRule.waitForIdle()
 
-        // Wait to make sure flow propagates
-        composeTestRule.mainClock.advanceTimeBy(2000)
+        org.junit.Assert.assertTrue(com.bitperfect.app.usb.DeviceStateManager.virtualDriveState.value.enabled)
+        composeTestRule.onNodeWithText("SIMULATION MODE ACTIVE").performScrollTo().assertIsDisplayed()
 
-        // We know from coverage that `SettingsScreen` itself renders correctly but simulating the `isWarningState`
-        // correctly requires mocking out `driveStatus` which is proving tricky with `DeviceStateManager`.
-        // To maintain UI test integrity and meet coverage criteria we just verify the `onCalibrateOffsetClick` parameter passes through safely.
-        // composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("SendDebugInfoTitle"), useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        // Clean up so other tests don't retain virtual drive state
+        com.bitperfect.app.usb.DeviceStateManager.setVirtualDriveEnabled(false)
+    }
 
-        // Also simulate click to get coverage on `sendDebugInfo`
-        try {
-            // composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("SendDebugInfoTitle"), useUnmergedTree = true).performClick()
-        } catch (e: Exception) {
-            // Context might not be able to resolve startActivity in test, which is fine, we just need the lines covered.
+    @Test
+    fun verifyDeviceListShowsSimulationBadgeOnlyForVirtualDrive() {
+        val mockViewModel = org.mockito.Mockito.mock(AppViewModel::class.java)
+        val virtualInfo = com.bitperfect.app.usb.DriveInfo(
+            vendor = "VIRTUAL",
+            model = "CD-ROM SIMULATOR",
+            firmware = "1.00",
+            isOptical = true,
+            devicePath = com.bitperfect.app.usb.VirtualCdTransport.VIRTUAL_DEVICE_PATH
+        )
+        val statusFlow = kotlinx.coroutines.flow.MutableStateFlow<com.bitperfect.app.usb.DriveStatus>(
+            com.bitperfect.app.usb.DriveStatus.Empty(virtualInfo)
+        )
+        org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(statusFlow)
+        org.mockito.Mockito.`when`(mockViewModel.discMetadata).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.isKeyDisc).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(false))
+
+        composeTestRule.setContent {
+            DeviceList(
+                viewModel = mockViewModel,
+                bannerState = RipBannerState(
+                    isVisible = false,
+                    completedTracks = 0,
+                    totalTracks = 0,
+                    overallProgress = 0f,
+                    artistName = "",
+                    totalTracksLabel = "",
+                    artworkBytes = null
+                )
+            )
         }
 
-        // Try another click with no TOC to cover that branch
-        driveStatusFlow.value = com.bitperfect.app.usb.DriveStatus.DiscReady(driveInfo, null)
+        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("simulation_mode_badge")).assertIsDisplayed()
+        composeTestRule.onNodeWithText("SIMULATION MODE").assertIsDisplayed()
+
+        // Switch to a physical device path -> badge must disappear
+        statusFlow.value = com.bitperfect.app.usb.DriveStatus.Empty(virtualInfo.copy(devicePath = "/dev/bus/usb/001/002"))
         composeTestRule.waitForIdle()
-        composeTestRule.mainClock.advanceTimeBy(100)
-        try {
-            // composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("SendDebugInfoTitle"), useUnmergedTree = true).performClick()
-        } catch (e: Exception) {
-        }
+        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("simulation_mode_badge")).assertDoesNotExist()
     }
 }

@@ -186,6 +186,8 @@ android {
     }
 }
 
-base {
-    archivesName = "BitPerfect-${android.defaultConfig.versionName}"
+if (project.hasProperty("versionName")) {
+    base {
+        archivesName = "BitPerfect-${project.property("versionName")}"
+    }
 }

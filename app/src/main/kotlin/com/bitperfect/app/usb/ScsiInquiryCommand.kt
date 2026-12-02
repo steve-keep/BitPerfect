@@ -7,8 +7,8 @@ import java.nio.ByteBuffer
 
 class ScsiInquiryCommand(
     private val transport: UsbTransport,
-    private val outEndpoint: UsbEndpoint,
-    private val inEndpoint: UsbEndpoint
+    private val outEndpoint: UsbEndpoint?,
+    private val inEndpoint: UsbEndpoint?
 ) {
     fun execute(): DriveInfo? {
         val tag = transport.nextTag()
@@ -32,7 +32,7 @@ class ScsiInquiryCommand(
         buffer.put(0)
 
         // Send CBW
-        var transferred = transport.bulkTransfer(outEndpoint, cbw, cbw.size, 5000)
+        var transferred = transport.transferOut(outEndpoint, cbw, cbw.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to send CBW")
             return null
@@ -40,7 +40,7 @@ class ScsiInquiryCommand(
 
         // Read Data
         val inquiryData = ByteArray(36)
-        transferred = transport.bulkTransfer(inEndpoint, inquiryData, inquiryData.size, 5000)
+        transferred = transport.transferIn(inEndpoint, inquiryData, inquiryData.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to read INQUIRY data")
             return null
@@ -48,7 +48,7 @@ class ScsiInquiryCommand(
 
         // Read CSW (Command Status Wrapper)
         val csw = ByteArray(13)
-        transferred = transport.bulkTransfer(inEndpoint, csw, csw.size, 5000)
+        transferred = transport.transferIn(inEndpoint, csw, csw.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to read CSW")
             return null

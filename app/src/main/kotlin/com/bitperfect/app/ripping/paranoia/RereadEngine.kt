@@ -30,7 +30,7 @@ class RereadEngine(
         val readAttempts = mutableListOf<ReadAttempt>()
 
         for (attempt in 1..maxRereads) {
-            AppLogger.d("RereadEngine", "reread_attempt strategy=\${strategy.strategyName} lba=\${failedChunk.startLba} attempt=\$attempt")
+            AppLogger.d("RereadEngine", "reread_attempt strategy=${strategy.strategyName} lba=${failedChunk.startLba} attempt=$attempt")
 
             val startMs = clock.nowMs()
             val currentAttempt = strategy.performAttempt(context.copy(rereadAttempt = attempt), failedChunk, readChunk)
@@ -66,9 +66,9 @@ class RereadEngine(
                 )
 
                 if (overlapsProperly) {
-                    AppLogger.d("RereadEngine", "reread_match overlap check passed for strategy=\${strategy.strategyName} attempt=\$attempt lba=\${failedChunk.startLba}")
+                    AppLogger.d("RereadEngine", "reread_match overlap check passed for strategy=${strategy.strategyName} attempt=$attempt lba=${failedChunk.startLba}")
                 } else {
-                    AppLogger.d("RereadEngine", "reread_mismatch overlap check failed for strategy=\${strategy.strategyName} attempt=\$attempt lba=\${failedChunk.startLba}")
+                    AppLogger.d("RereadEngine", "reread_mismatch overlap check failed for strategy=${strategy.strategyName} attempt=$attempt lba=${failedChunk.startLba}")
                 }
 
                 // 2. Check stability if we have a previous attempt
@@ -81,7 +81,7 @@ class RereadEngine(
                 }
 
                 if (overlapsProperly && isStable) {
-                     AppLogger.d("RereadEngine", "reread_recovered strategy=\${strategy.strategyName} lba=\${failedChunk.startLba} overlapStartLba=\${previousVerifiedChunk.endLba - (verifier.overlapSizeBytes / 2352)} confidence=HIGH")
+                     AppLogger.d("RereadEngine", "reread_recovered strategy=${strategy.strategyName} lba=${failedChunk.startLba} overlapStartLba=${previousVerifiedChunk.endLba - (verifier.overlapSizeBytes / 2352)} confidence=HIGH")
                      val successAttempt = currentAttempt.copy(rereadCount = attempt)
                      val metadata = RecoveryMetadata(strategy.strategyName, window.startLba, window.startLba + window.sectorCount, attempt, true)
 
@@ -91,7 +91,7 @@ class RereadEngine(
                 lastAttempt = currentAttempt
                 previousRereadCandidate = currentAttempt
             } else {
-                AppLogger.w("RereadEngine", "reread_attempt failed to read data strategy=\${strategy.strategyName} lba=\${failedChunk.startLba} attempt=\$attempt")
+                AppLogger.w("RereadEngine", "reread_attempt failed to read data strategy=${strategy.strategyName} lba=${failedChunk.startLba} attempt=$attempt")
             }
         }
 

@@ -26,11 +26,15 @@ import androidx.core.content.FileProvider
 import java.io.File
 import com.bitperfect.app.BuildConfig
 import com.bitperfect.core.utils.SettingsManager
+import com.bitperfect.app.usb.DeviceStateManager
 import com.bitperfect.app.usb.DriveInfo
 import com.bitperfect.app.usb.DriveStatus
+import com.bitperfect.app.usb.VirtualDiscPreset
 
 import android.content.Context
 import com.bitperfect.core.services.DriveOffsetRepository
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.font.FontWeight
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -423,7 +427,195 @@ fun SettingsScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(24.dp))
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+        }
+
+        if (BuildConfig.DEBUG) {
+            item {
+                DebugVirtualDriveSection()
+            }
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun DebugVirtualDriveSection() {
+    val virtualState by DeviceStateManager.virtualDriveState.collectAsState()
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(start = 24.dp, top = 16.dp, bottom = 8.dp)) {
+            Text(
+                text = "VIRTUAL CD DRIVE (DEBUG)",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Enable Virtual CD Drive",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Emulates a USB optical drive with real TOCs & MusicBrainz lookup",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = virtualState.enabled,
+                        onCheckedChange = { DeviceStateManager.setVirtualDriveEnabled(it) },
+                        modifier = Modifier.testTag("virtual_drive_toggle")
+                    )
+                }
+
+                if (virtualState.enabled) {
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.testTag("virtual_drive_simulation_pill")
+                    ) {
+                        Text(
+                            text = "SIMULATION MODE ACTIVE",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
+                        text = "Disc Preset",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+
+                    VirtualDiscPreset.entries.forEach { preset ->
+                        val isSelected = virtualState.selectedPreset == preset
+                        Surface(
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.surfaceContainerHighest
+                            } else {
+                                Color.Transparent
+                            },
+                            shape = MaterialTheme.shapes.small,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clickable { DeviceStateManager.selectVirtualDiscPreset(preset) }
+                                .testTag("virtual_preset_${preset.name.lowercase()}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                RadioButton(
+                                    selected = isSelected,
+                                    onClick = { DeviceStateManager.selectVirtualDiscPreset(preset) }
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = preset.displayName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = preset.description,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Simulate Transient Read Jitter",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Triggers periodic overlap mismatches & paranoia recovery",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = virtualState.simulateTransientJitter,
+                            onCheckedChange = { DeviceStateManager.setVirtualJitterEnabled(it) },
+                            modifier = Modifier.testTag("virtual_jitter_toggle")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Button(
+                            onClick = { DeviceStateManager.reloadVirtualTray() },
+                            shape = MaterialTheme.shapes.small,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                contentColor = MaterialTheme.colorScheme.onSurface
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("virtual_reload_button")
+                        ) {
+                            Text("Reload Disc")
+                        }
+                        Button(
+                            onClick = { DeviceStateManager.ejectDrive() },
+                            shape = MaterialTheme.shapes.small,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                contentColor = MaterialTheme.colorScheme.onSurface
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("virtual_eject_button")
+                        ) {
+                            Text("Eject")
+                        }
+                    }
+                }
             }
         }
     }

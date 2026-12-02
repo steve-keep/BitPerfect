@@ -27,6 +27,10 @@ class AudioAnalyser {
     private val bpmBuffer = FloatArray(bpmWindowSize)
     private var bpmBufferPos = 0
 
+    // Reusable FFT scratch buffers (avoids per-window FloatArray allocations)
+    private val bpmComplex = FloatArray(bpmWindowSize * 2)
+    private val stftComplex = FloatArray(stftWindowSize * 2)
+
     // FFT trigonometric caching
     private val maxFftSize = maxOf(stftWindowSize, bpmWindowSize)
     private val wReTable = FloatArray(maxFftSize / 2)
@@ -72,6 +76,34 @@ class AudioAnalyser {
     // Camelot Wheel Mapping (Major, Minor) for C, C#, D, D#, E, F, F#, G, G#, A, A#, B
     private val camelotMajor = arrayOf("8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B")
     private val camelotMinor = arrayOf("5A", "12A", "7A", "2A", "9A", "4A", "11A", "6A", "1A", "8A", "3A", "10A")
+
+    companion object {
+        private const val BPM_WINDOW_SIZE = 512
+        private const val STFT_WINDOW_SIZE = 4096
+
+        private val BPM_HANN_WINDOW = FloatArray(BPM_WINDOW_SIZE) { i ->
+            0.5f * (1f - cos(2f * PI.toFloat() * i / (BPM_WINDOW_SIZE - 1)))
+        }
+
+        private val STFT_HANN_WINDOW = FloatArray(STFT_WINDOW_SIZE) { i ->
+            0.5f * (1f - cos(2f * PI.toFloat() * i / (STFT_WINDOW_SIZE - 1)))
+        }
+
+        private val CHROMA_BIN_LUT = IntArray(STFT_WINDOW_SIZE / 2) { i ->
+            if (i == 0) {
+                -1
+            } else {
+                val freq = i * 44100.0f / STFT_WINDOW_SIZE
+                if (freq > 0f) {
+                    val note = 69 + 12 * (log10(freq / 440.0f) / log10(2.0f))
+                    val bin = (kotlin.math.round(note) % 12).toInt()
+                    if (bin in 0..11) bin else -1
+                } else {
+                    -1
+                }
+            }
+        }
+    }
 
     fun feed(chunk: ByteArray) {
         val samples = chunk.size / 4 // 16-bit stereo = 4 bytes per sample frame
@@ -155,25 +187,17 @@ class AudioAnalyser {
     }
 
     private fun processBpmWindow() {
-        val windowed = FloatArray(bpmWindowSize)
         for (i in 0 until bpmWindowSize) {
-            // Hann window
-            val w = 0.5f * (1f - cos(2f * PI.toFloat() * i / (bpmWindowSize - 1)))
-            windowed[i] = bpmBuffer[i] * w
+            bpmComplex[2 * i] = bpmBuffer[i] * BPM_HANN_WINDOW[i]
+            bpmComplex[2 * i + 1] = 0f
         }
 
-        val complex = FloatArray(bpmWindowSize * 2)
-        for (i in 0 until bpmWindowSize) {
-            complex[2 * i] = windowed[i]
-            complex[2 * i + 1] = 0f
-        }
-
-        fft(complex, bpmWindowSize)
+        fft(bpmComplex, bpmWindowSize)
 
         var flux = 0f
         for (i in 0 until bpmWindowSize / 2) {
-            val re = complex[2 * i]
-            val im = complex[2 * i + 1]
+            val re = bpmComplex[2 * i]
+            val im = bpmComplex[2 * i + 1]
             val mag = sqrt(re * re + im * im)
             val diff = mag - prevMag[i]
             if (diff > 0) flux += diff
@@ -183,36 +207,19 @@ class AudioAnalyser {
     }
 
     private fun processChromaWindow() {
-        val windowed = FloatArray(stftWindowSize)
         for (i in 0 until stftWindowSize) {
-            // Hann window
-            val w = 0.5f * (1f - cos(2f * PI.toFloat() * i / (stftWindowSize - 1)))
-            windowed[i] = stftBuffer[i] * w
+            stftComplex[2 * i] = stftBuffer[i] * STFT_HANN_WINDOW[i]
+            stftComplex[2 * i + 1] = 0f
         }
 
-        val complex = FloatArray(stftWindowSize * 2)
-        for (i in 0 until stftWindowSize) {
-            complex[2 * i] = windowed[i]
-            complex[2 * i + 1] = 0f
-        }
-
-        fft(complex, stftWindowSize)
+        fft(stftComplex, stftWindowSize)
 
         for (i in 1 until stftWindowSize / 2) { // Skip DC
-            val re = complex[2 * i]
-            val im = complex[2 * i + 1]
-            val mag = sqrt(re * re + im * im)
-
-            val freq = i * 44100.0f / stftWindowSize
-            if (freq > 0) {
-                // MIDI note number (A4 = 69 = 440Hz)
-                val note = 69 + 12 * (log10(freq / 440.0f) / log10(2.0f))
-                val bin = (kotlin.math.round(note) % 12).toInt()
-                // Note: low-frequency content below MIDI 0 (note < 0) will yield a negative bin.
-                // This is irrelevant for chroma and is deliberately excluded here.
-                if (bin in 0..11) {
-                    chromaBins[bin] += mag
-                }
+            val bin = CHROMA_BIN_LUT[i]
+            if (bin >= 0) {
+                val re = stftComplex[2 * i]
+                val im = stftComplex[2 * i + 1]
+                chromaBins[bin] += sqrt(re * re + im * im)
             }
         }
     }

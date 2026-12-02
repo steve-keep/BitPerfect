@@ -33,6 +33,14 @@ class OverlapRecoveryStrategy(
         // Create a new VerifiedChunk by combining the new overlap with the rest of the failed chunk
         val failedPcmSize = failedChunk.pcm.size
         val remainderPcmSize = failedPcmSize - verifier.overlapSizeBytes
+        if (remainderPcmSize <= 0) {
+            val trimmedPcm = readAttempt.pcm.copyOfRange(0, minOf(readAttempt.pcm.size, failedPcmSize))
+            return failedChunk.copy(
+                pcm = trimmedPcm,
+                overlapHead = verifier.extractOverlapHead(trimmedPcm),
+                overlapTail = verifier.extractOverlapTail(trimmedPcm)
+            )
+        }
 
         val newPcm = ByteArray(failedPcmSize)
         // Copy the newly read overlap PCM to the HEAD

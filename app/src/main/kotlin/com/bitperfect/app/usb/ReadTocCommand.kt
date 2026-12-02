@@ -10,8 +10,8 @@ import java.nio.ByteOrder
 
 class ReadTocCommand(
     private val transport: UsbTransport,
-    private val outEndpoint: UsbEndpoint,
-    private val inEndpoint: UsbEndpoint
+    private val outEndpoint: UsbEndpoint?,
+    private val inEndpoint: UsbEndpoint?
 ) {
     fun execute(): Pair<DiscToc, ByteArray>? {
         val tag = transport.nextTag()
@@ -45,7 +45,7 @@ class ReadTocCommand(
 
 
         // Send CBW
-        var transferred = transport.bulkTransfer(outEndpoint, cbw, cbw.size, 5000)
+        var transferred = transport.transferOut(outEndpoint, cbw, cbw.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to send CBW")
             return null
@@ -53,7 +53,7 @@ class ReadTocCommand(
 
         // Read TOC data in a single buffered read
         val tocData = ByteArray(804)
-        val totalTocRead = transport.bulkTransfer(inEndpoint, tocData, 804, 5000)
+        val totalTocRead = transport.transferIn(inEndpoint, tocData, 804, 5000)
         if (totalTocRead < 4) {
             AppLogger.e(TAG, "Failed to read TOC data: only $totalTocRead bytes received")
             return null
@@ -63,7 +63,7 @@ class ReadTocCommand(
 
         // Read CSW (Command Status Wrapper)
         val csw = ByteArray(13)
-        transferred = transport.bulkTransfer(inEndpoint, csw, csw.size, 5000)
+        transferred = transport.transferIn(inEndpoint, csw, csw.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to read CSW")
             return null
@@ -293,21 +293,21 @@ class ReadTocCommand(
         buffer.put(0)
 
         // Send CBW
-        var transferred = transport.bulkTransfer(outEndpoint, cbw, cbw.size, 5000)
+        var transferred = transport.transferOut(outEndpoint, cbw, cbw.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to send CBW for Full TOC")
             return null
         }
 
         val tocData = ByteArray(allocLen)
-        val totalTocRead = transport.bulkTransferFully(inEndpoint, tocData, allocLen, 5000)
+        val totalTocRead = transport.transferInFully(inEndpoint, tocData, allocLen, 5000)
         if (totalTocRead < 4) {
             AppLogger.e(TAG, "Failed to read Full TOC data")
             return null
         }
 
         val csw = ByteArray(13)
-        transferred = transport.bulkTransfer(inEndpoint, csw, csw.size, 5000)
+        transferred = transport.transferIn(inEndpoint, csw, csw.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to read CSW for Full TOC")
             return null
@@ -418,21 +418,21 @@ class ReadTocCommand(
         buffer.put(0)
 
         // Send CBW
-        var transferred = transport.bulkTransfer(outEndpoint, cbw, cbw.size, 5000)
+        var transferred = transport.transferOut(outEndpoint, cbw, cbw.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to send CBW for MSF Session 1")
             return null
         }
 
         val tocData = ByteArray(allocLen)
-        val totalBytesRead = transport.bulkTransferFully(inEndpoint, tocData, allocLen, 5000)
+        val totalBytesRead = transport.transferInFully(inEndpoint, tocData, allocLen, 5000)
         if (totalBytesRead < 4) {
             AppLogger.e(TAG, "Failed to read MSF Session 1 data")
             return null
         }
 
         val csw = ByteArray(13)
-        transferred = transport.bulkTransfer(inEndpoint, csw, csw.size, 5000)
+        transferred = transport.transferIn(inEndpoint, csw, csw.size, 5000)
         if (transferred < 0) {
             AppLogger.e(TAG, "Failed to read CSW for MSF Session 1")
             return null

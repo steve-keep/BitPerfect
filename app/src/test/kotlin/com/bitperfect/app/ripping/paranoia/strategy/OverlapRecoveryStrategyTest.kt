@@ -89,4 +89,16 @@ class OverlapRecoveryStrategyTest {
         }
         assertNull(result)
     }
+
+    @Test
+    fun `performAttempt handles failed chunk smaller than overlap size without negative array copy`() = runBlocking {
+        val shortFinalChunk = createChunk(200, 4, 0)
+        val result = strategy.performAttempt(RecoveryContext(0, 0, 0, 0, null, null, RipConfidence.HIGH), shortFinalChunk) { lba, sectors ->
+            createChunk(lba, sectors, 7)
+        }
+        assertNotNull(result)
+        assertEquals(4 * sectorSize, result!!.pcm.size)
+        val expected = ByteArray(4 * sectorSize) { 7 }
+        assertArrayEquals(expected, result.pcm)
+    }
 }

@@ -33,7 +33,7 @@ class ReducedChunkRereadStrategy(
         readChunk: suspend (lba: Int, sectors: Int) -> VerifiedChunk?
     ): VerifiedChunk? {
         val window = getRecoveryWindow(failedChunk)
-        AppLogger.d("ReducedChunkRereadStrategy", "[US-021] Reduced chunk recovery enabled. ChunkSize=\${window.sectorCount} sectors")
+        AppLogger.d("ReducedChunkRereadStrategy", "[US-021] Reduced chunk recovery enabled. ChunkSize=${window.sectorCount} sectors")
         return readChunk(window.startLba, window.sectorCount)
     }
 }

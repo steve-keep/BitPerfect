@@ -32,7 +32,7 @@ class RecoveryCoordinator(
         var strategy: RecoveryStrategy = OverlapRecoveryStrategy(verifier)
 
         for (transition in 0 until maxStrategyTransitions) {
-            AppLogger.d("RecoveryCoordinator", "[US-021] Escalation triggered. Strategy=\${strategy.strategyName} Depth=\$currentDepth")
+            AppLogger.d("RecoveryCoordinator", "[US-021] Escalation triggered. Strategy=${strategy.strategyName} Depth=$currentDepth")
 
             val context = RecoveryContext(
                 trackNumber = 0,
@@ -61,7 +61,7 @@ class RecoveryCoordinator(
             currentChunk = result.chunk
 
             if (result is RereadExecutionResult.Recovered) {
-                AppLogger.d("RecoveryCoordinator", "[US-021] Recovery successful with \${strategy.strategyName}")
+                AppLogger.d("RecoveryCoordinator", "[US-021] Recovery successful with ${strategy.strategyName}")
                 val history = multiPassComparator.analyze(candidateOverlaps)
                 return RereadRecoveryResult.Recovered(result.chunk, metadataHistory, history)
             }
@@ -76,7 +76,7 @@ class RecoveryCoordinator(
             )
 
             if (driftEvent != null) {
-                AppLogger.i("RecoveryCoordinator", "[US-021] Drift detected. Shift=\${driftEvent.shiftSamples} samples. Confidence=\${driftEvent.confidence}")
+                AppLogger.i("RecoveryCoordinator", "[US-021] Drift detected. Shift=${driftEvent.shiftSamples} samples. Confidence=${driftEvent.confidence}")
             }
 
             val escalationState = EscalationState(

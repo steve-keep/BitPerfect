@@ -68,6 +68,11 @@ class UsbDriveDetector(
     @Volatile
     private var pendingPermissionTimestampMs: Long = 0L
     private val knownNonOpticalDevices = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+    @Volatile
+    private var virtualTransport: VirtualCdTransport? = null
+
+    val isVirtualDriveActive: Boolean
+        get() = virtualTransport != null || transport is VirtualEndpointlessTransport
 
     private val ACTION_USB_PERMISSION = "com.bitperfect.app.USB_PERMISSION"
 
@@ -152,6 +157,7 @@ class UsbDriveDetector(
     }
 
     fun rescanIfNeeded() {
+        if (isVirtualDriveActive) return
         val currentStatus = _driveStatus.value
         val attachedMassStorage = usbManager.deviceList.values.filter { isMassStorageDevice(it) }
 
@@ -199,6 +205,12 @@ class UsbDriveDetector(
     }
 
     fun scanForDevices() {
+        val activeVirtual = virtualTransport
+        if (activeVirtual != null) {
+            startVirtualInterrogation(activeVirtual)
+            return
+        }
+
         interrogateJob?.cancel()
         interrogateJob = null
         pollingJob?.cancel()
@@ -217,6 +229,116 @@ class UsbDriveDetector(
                 checkAndRequestPermission(device, force = true)
                 return
             }
+        }
+    }
+
+    fun attachVirtualDrive(
+        preset: VirtualDiscPreset = VirtualDiscPreset.KYUSS_BLUES_FOR_THE_RED_SUN,
+        simulateSpinUp: Boolean = true,
+        simulateTransientJitter: Boolean = false
+    ): VirtualCdTransport {
+        val vTransport = VirtualCdTransport(
+            initialPreset = preset,
+            simulateSpinUp = simulateSpinUp,
+            simulateTransientJitter = simulateTransientJitter
+        )
+        virtualTransport = vTransport
+        startVirtualInterrogation(vTransport)
+        return vTransport
+    }
+
+    fun detachVirtualDrive() {
+        virtualTransport = null
+        scanForDevices()
+    }
+
+    fun swapVirtualDisc(preset: VirtualDiscPreset) {
+        val vTransport = virtualTransport ?: return
+        vTransport.loadDisc(preset, withSpinUp = true)
+        startVirtualInterrogation(vTransport)
+    }
+
+    fun reloadVirtualTray() {
+        val vTransport = virtualTransport ?: return
+        vTransport.closeTrayAndReload(withSpinUp = true)
+        startVirtualInterrogation(vTransport)
+    }
+
+    fun setVirtualJitterSimulation(enabled: Boolean) {
+        virtualTransport?.simulateTransientJitter = enabled
+    }
+
+    @Synchronized
+    private fun startVirtualInterrogation(vTransport: VirtualCdTransport) {
+        val previousInterrogate = interrogateJob
+        pollingJob?.cancel()
+        pollingJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+
+        interrogateJob = scope.launch {
+            previousInterrogate?.cancelAndJoin()
+            connectionLock.withLock {
+                interrogateVirtualDevice(vTransport)
+            }
+        }
+    }
+
+    private suspend fun interrogateVirtualDevice(vTransport: VirtualCdTransport) {
+        UsbDebugLogger.log("interrogateVirtualDevice: preset=${vTransport.preset.name}")
+        pollingJob?.cancel()
+        pollingJob = null
+        cleanupConnection()
+
+        _driveStatus.value = DriveStatus.Connecting()
+        targetDeviceName = VirtualCdTransport.VIRTUAL_DEVICE_PATH
+        targetVendorId = 0x1D6B
+        targetProductId = 0x0002
+        transport = vTransport
+        inEndpoint = null
+        outEndpoint = null
+
+        try {
+            val baseInfo = ScsiInquiryCommand(vTransport, null, null).execute()
+            if (baseInfo == null) {
+                _driveStatus.value = DriveStatus.Error("Virtual INQUIRY command failed")
+                cleanupConnection()
+                return
+            }
+            val info = baseInfo.copy(
+                vendorId = 0x1D6B,
+                productId = 0x0002,
+                devicePath = VirtualCdTransport.VIRTUAL_DEVICE_PATH
+            )
+
+            val cbwTag = vTransport.nextTag()
+            when (executeSingleTestUnitReady(vTransport, null, null, cbwTag)) {
+                TurResult.READY -> {
+                    val tocResult = readTocWithRetry(vTransport, null, null)
+                    if (tocResult != null) {
+                        _driveStatus.value = DriveStatus.DiscReady(info, tocResult.first, tocResult.second)
+                    } else {
+                        _driveStatus.value = DriveStatus.Error("Failed to read virtual disc layout", info)
+                    }
+                }
+                TurResult.SPINNING_UP -> _driveStatus.value = DriveStatus.SpinningUp(info)
+                TurResult.TRAY_OPEN -> _driveStatus.value = DriveStatus.Open(info)
+                TurResult.NOT_READY, TurResult.TRANSFER_ERROR -> _driveStatus.value = DriveStatus.Empty(info)
+                TurResult.CONNECTION_DEAD -> {
+                    _driveStatus.value = DriveStatus.Error("Virtual connection error", info)
+                    cleanupConnection()
+                    return
+                }
+            }
+
+            startPollingLoop(info)
+        } catch (e: CancellationException) {
+            cleanupConnection()
+            throw e
+        } catch (e: Exception) {
+            AppLogger.e(TAG, "Error interrogating virtual device", e)
+            _driveStatus.value = DriveStatus.Error(e.message ?: "Unknown virtual drive error", _driveStatus.value.info)
+            cleanupConnection()
         }
     }
 
@@ -527,6 +649,7 @@ class UsbDriveDetector(
     }
 
     private fun isTargetDeviceStillAttached(): Boolean {
+        if (isVirtualDriveActive) return true
         val activeName = targetDeviceName ?: return true
         return usbManager.deviceList.values.any { it.deviceName == activeName }
     }
@@ -548,7 +671,10 @@ class UsbDriveDetector(
                     val currentOutEndpoint = outEndpoint
                     val currentInEndpoint = inEndpoint
 
-                    if (currentTransport == null || currentOutEndpoint == null || currentInEndpoint == null) {
+                    if (currentTransport == null ||
+                        (currentTransport !is VirtualEndpointlessTransport &&
+                            (currentOutEndpoint == null || currentInEndpoint == null))
+                    ) {
                         break
                     }
 
@@ -677,7 +803,7 @@ class UsbDriveDetector(
         }
     }
 
-    private fun executeSingleTestUnitReady(transport: UsbTransport, outEndpoint: UsbEndpoint, inEndpoint: UsbEndpoint, tag: Int): TurResult {
+    private fun executeSingleTestUnitReady(transport: UsbTransport, outEndpoint: UsbEndpoint?, inEndpoint: UsbEndpoint?, tag: Int): TurResult {
         UsbDebugLogger.log("--- TUR poll tag=$tag ---")
         // CBW: 31 bytes
         val cbw = ByteArray(31)
@@ -698,7 +824,7 @@ class UsbDriveDetector(
         buffer.put(0)
 
         // Send CBW
-        var transferred = transport.bulkTransfer(outEndpoint, cbw, cbw.size, 15000)
+        var transferred = transport.transferOut(outEndpoint, cbw, cbw.size, 15000)
         UsbDebugLogger.log("TUR tag=$tag cbwSent=$transferred")
         if (transferred < 0) {
             AppLogger.e(TAG, "TUR: Failed to send CBW — transfer error")
@@ -709,7 +835,7 @@ class UsbDriveDetector(
 
         // Read CSW (Command Status Wrapper)
         val csw = ByteArray(13)
-        transferred = transport.bulkTransfer(inEndpoint, csw, csw.size, 15000)
+        transferred = transport.transferIn(inEndpoint, csw, csw.size, 15000)
         UsbDebugLogger.log("TUR tag=$tag cswRead=$transferred")
         if (transferred < 0) {
             AppLogger.e(TAG, "TUR: Failed to read CSW — transfer error")
@@ -738,7 +864,7 @@ class UsbDriveDetector(
         return TurResult.READY
     }
 
-    private suspend fun readTocWithRetry(transport: UsbTransport, outEndpoint: UsbEndpoint, inEndpoint: UsbEndpoint): Pair<com.bitperfect.core.models.DiscToc, ByteArray>? {
+    private suspend fun readTocWithRetry(transport: UsbTransport, outEndpoint: UsbEndpoint?, inEndpoint: UsbEndpoint?): Pair<com.bitperfect.core.models.DiscToc, ByteArray>? {
         val tocCommand = ReadTocCommand(transport, outEndpoint, inEndpoint)
         var tocResult: Pair<com.bitperfect.core.models.DiscToc, ByteArray>? = null
         for (attempt in 1..3) {
@@ -754,7 +880,7 @@ class UsbDriveDetector(
         return tocResult
     }
 
-    private fun executeRequestSense(transport: UsbTransport, outEndpoint: UsbEndpoint, inEndpoint: UsbEndpoint, tag: Int): SenseResult {
+    private fun executeRequestSense(transport: UsbTransport, outEndpoint: UsbEndpoint?, inEndpoint: UsbEndpoint?, tag: Int): SenseResult {
         val cbw = ByteArray(31)
         val buffer = ByteBuffer.wrap(cbw).order(java.nio.ByteOrder.LITTLE_ENDIAN)
         buffer.putInt(0x43425355) // dCBWSignature
@@ -773,18 +899,18 @@ class UsbDriveDetector(
         buffer.put(0)
 
         // Send CBW
-        var transferred = transport.bulkTransfer(outEndpoint, cbw, cbw.size, 15000)
+        var transferred = transport.transferOut(outEndpoint, cbw, cbw.size, 15000)
         UsbDebugLogger.log("TUR tag=$tag cbwSent=$transferred")
         if (transferred < 0) return SenseResult.NOT_READY
 
         // Read Data
         val senseData = ByteArray(18)
-        transferred = transport.bulkTransfer(inEndpoint, senseData, senseData.size, 15000)
+        transferred = transport.transferIn(inEndpoint, senseData, senseData.size, 15000)
         if (transferred < 0) return SenseResult.NOT_READY
 
         // Read CSW
         val csw = ByteArray(13)
-        transport.bulkTransfer(inEndpoint, csw, csw.size, 15000)
+        transport.transferIn(inEndpoint, csw, csw.size, 15000)
 
         val senseKey = senseData[2].toInt() and 0x0F
         val asc = senseData[12].toInt() and 0xFF

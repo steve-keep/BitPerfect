@@ -26,6 +26,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -555,92 +556,137 @@ fun DeviceList(
     val isKeyDisc by viewModel.isKeyDisc.collectAsState()
 
     if (driveStatus !is DriveStatus.NoDrive) {
-        Box(modifier = modifier, contentAlignment = Alignment.Center) {
-            if (bannerState.isVisible) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF141414)),
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, Color(0xFF2A2A2A)),
-                    modifier = Modifier.fillMaxWidth().clickable {
-                        viewModel.viewCdTracks()
-                        onNavigateToTrackList()
-                    }
+        val isSimulationMode = driveStatus.info?.devicePath == com.bitperfect.app.usb.VirtualCdTransport.VIRTUAL_DEVICE_PATH
+        Column(modifier = modifier) {
+            if (isSimulationMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    RipProgressContent(
-                        bannerState = bannerState,
-                        onStopRipClick = {
-                            viewModel.cancelRip(true)
-                            viewModel.ejectDrive()
+                    Surface(
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.testTag("simulation_mode_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Album,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "SIMULATION MODE",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
                         }
-                    )
+                    }
+                    if (driveStatus is DriveStatus.Open || driveStatus is DriveStatus.Empty) {
+                        TextButton(
+                            onClick = { com.bitperfect.app.usb.DeviceStateManager.reloadVirtualTray() },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        ) {
+                            Text("Reload Virtual Disc")
+                        }
+                    }
                 }
-            } else {
-                when (val currentStatus = driveStatus) {
-                    is DriveStatus.NoDrive -> { /* Should not be reached, handled above */ }
-                    is DriveStatus.Connecting -> DriveStatusCard(
-                        icon = Icons.Outlined.HourglassEmpty,
-                        headline = "Connecting…",
-                        subtitle = "Detecting drive capabilities",
+            }
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                if (bannerState.isVisible) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = Color(0xFF141414)),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, Color(0xFF2A2A2A)),
+                        modifier = Modifier.fillMaxWidth().clickable {
+                            viewModel.viewCdTracks()
+                            onNavigateToTrackList()
+                        }
+                    ) {
+                        RipProgressContent(
+                            bannerState = bannerState,
+                            onStopRipClick = {
+                                viewModel.cancelRip(true)
+                                viewModel.ejectDrive()
+                            }
+                        )
+                    }
+                } else {
+                    when (val currentStatus = driveStatus) {
+                        is DriveStatus.NoDrive -> { /* Should not be reached, handled above */ }
+                        is DriveStatus.Connecting -> DriveStatusCard(
+                            icon = Icons.Outlined.HourglassEmpty,
+                            headline = "Connecting…",
+                            subtitle = "Detecting drive capabilities",
+                            showSpinner = true
+                        )
+                    is DriveStatus.PermissionDenied -> DriveStatusCard(
+                        icon = Icons.Outlined.Lock,
+                        headline = "Access Denied",
+                        subtitle = "Re-connect and allow access when prompted"
+                    )
+                    is DriveStatus.NotOptical -> DriveStatusCard(
+                        icon = Icons.Outlined.DeviceUnknown,
+                        headline = "Unsupported Device",
+                        subtitle = "Connected device is not a CD drive"
+                    )
+                    is DriveStatus.Empty -> DriveStatusCard(
+                        icon = Icons.Outlined.Album,
+                        headline = "No Disc Inserted",
+                        subtitle = "Insert a CD to continue"
+                    )
+                    is DriveStatus.Open -> DriveStatusCard(
+                        icon = Icons.Default.Eject,
+                        headline = "Tray Open",
+                        subtitle = "Insert a CD and close the tray"
+                    )
+                    is DriveStatus.SpinningUp -> DriveStatusCard(
+                        icon = Icons.Outlined.HourglassBottom,
+                        headline = "Spinning Up…",
+                        subtitle = "Reading disc information",
                         showSpinner = true
                     )
-                is DriveStatus.PermissionDenied -> DriveStatusCard(
-                    icon = Icons.Outlined.Lock,
-                    headline = "Access Denied",
-                    subtitle = "Re-connect and allow access when prompted"
-                )
-                is DriveStatus.NotOptical -> DriveStatusCard(
-                    icon = Icons.Outlined.DeviceUnknown,
-                    headline = "Unsupported Device",
-                    subtitle = "Connected device is not a CD drive"
-                )
-                is DriveStatus.Empty -> DriveStatusCard(
-                    icon = Icons.Outlined.Album,
-                    headline = "No Disc Inserted",
-                    subtitle = "Insert a CD to continue"
-                )
-                is DriveStatus.Open -> DriveStatusCard(
-                    icon = Icons.Default.Eject,
-                    headline = "Tray Open",
-                    subtitle = "Insert a CD and close the tray"
-                )
-                is DriveStatus.SpinningUp -> DriveStatusCard(
-                    icon = Icons.Outlined.HourglassBottom,
-                    headline = "Spinning Up…",
-                    subtitle = "Reading disc information",
-                    showSpinner = true
-                )
-                is DriveStatus.DetectingDisc -> DriveStatusCard(
-                    icon = Icons.Outlined.HourglassBottom,
-                    headline = "Detecting Disc…",
-                    subtitle = "Reading disc information",
-                    showSpinner = true
-                )
-                is DriveStatus.Ejecting -> DriveStatusCard(
-                    icon = Icons.Default.Eject,
-                    headline = "Ejecting…",
-                    subtitle = "Opening disc tray",
-                    showSpinner = true
-                )
-                is DriveStatus.DiscReady -> {
-                    DiscReadyCard(
-                        toc = currentStatus.toc,
-                        discMetadata = discMetadata,
-                        coverArtUrl = coverArtUrl,
-                        isKeyDisc = isKeyDisc,
-                        onClick = {
-                            viewModel.viewCdTracks()
-                            onViewCd()
-                        },
-                        onEjectClick = {
-                            viewModel.ejectDrive()
-                        }
+                    is DriveStatus.DetectingDisc -> DriveStatusCard(
+                        icon = Icons.Outlined.HourglassBottom,
+                        headline = "Detecting Disc…",
+                        subtitle = "Reading disc information",
+                        showSpinner = true
                     )
-                }
-                    is DriveStatus.Error -> DriveStatusCard(
-                        icon = Icons.Outlined.ErrorOutline,
-                        headline = "Drive Error",
-                        subtitle = currentStatus.message
+                    is DriveStatus.Ejecting -> DriveStatusCard(
+                        icon = Icons.Default.Eject,
+                        headline = "Ejecting…",
+                        subtitle = "Opening disc tray",
+                        showSpinner = true
                     )
+                    is DriveStatus.DiscReady -> {
+                        DiscReadyCard(
+                            toc = currentStatus.toc,
+                            discMetadata = discMetadata,
+                            coverArtUrl = coverArtUrl,
+                            isKeyDisc = isKeyDisc,
+                            onClick = {
+                                viewModel.viewCdTracks()
+                                onViewCd()
+                            },
+                            onEjectClick = {
+                                viewModel.ejectDrive()
+                            }
+                        )
+                    }
+                        is DriveStatus.Error -> DriveStatusCard(
+                            icon = Icons.Outlined.ErrorOutline,
+                            headline = "Drive Error",
+                            subtitle = currentStatus.message
+                        )
+                    }
                 }
             }
         }
