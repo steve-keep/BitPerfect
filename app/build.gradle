@@ -8,6 +8,7 @@ plugins {
 android {
     namespace 'com.bitperfect.app'
     compileSdk 36
+    buildToolsVersion "36.0.0"
 
     defaultConfig {
         applicationId "com.bitperfect.app"
@@ -25,10 +26,12 @@ android {
 
     signingConfigs {
         debug {
-            storeFile file('debug.keystore')
-            storePassword 'android'
-            keyAlias 'androiddebugkey'
-            keyPassword 'android'
+            if (file("${rootDir}/debug.keystore").exists()) {
+                storeFile file("${rootDir}/debug.keystore")
+                storePassword 'android'
+                keyAlias 'androiddebugkey'
+                keyPassword 'android'
+            }
         }
     }
 

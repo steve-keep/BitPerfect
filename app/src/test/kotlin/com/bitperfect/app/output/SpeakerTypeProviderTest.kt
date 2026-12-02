@@ -1,6 +1,7 @@
 package com.bitperfect.app.output
 
 import android.content.Context
+import android.content.pm.ProviderInfo
 import androidx.car.app.connection.CarConnection
 import androidx.lifecycle.MutableLiveData
 import androidx.test.core.app.ApplicationProvider
@@ -26,6 +27,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -38,6 +40,7 @@ class SpeakerTypeProviderTest {
     private lateinit var testScope: TestScope
     private lateinit var activeDeviceFlow: MutableStateFlow<OutputDevice>
     private lateinit var carConnectionTypeLiveData: MutableLiveData<Int>
+    private lateinit var context: Context
 
     @Before
     fun setUp() {
@@ -45,7 +48,14 @@ class SpeakerTypeProviderTest {
         Dispatchers.setMain(testDispatcher)
         testScope = TestScope(testDispatcher)
 
-        val context = ApplicationProvider.getApplicationContext<Context>()
+        context = ApplicationProvider.getApplicationContext()
+        Shadows.shadowOf(context.packageManager).addOrUpdateProvider(
+            ProviderInfo().apply {
+                authority = "androidx.car.app.connection"
+                packageName = "com.google.android.projection.gearhead"
+                name = "CarConnectionProvider"
+            }
+        )
 
         carConnectionTypeLiveData = MutableLiveData(CarConnection.CONNECTION_TYPE_NOT_CONNECTED)
         mockkConstructor(CarConnection::class)
@@ -111,5 +121,32 @@ class SpeakerTypeProviderTest {
         advanceUntilIdle()
 
         assertEquals(SpeakerType.ANDROID_AUTO, provider.getCurrentType())
+    }
+
+    @Test
+    fun `when car connection provider is missing, skips CarConnection and still tracks Bluetooth`() = runTest {
+        val mockPm = mockk<android.content.pm.PackageManager> {
+            every { resolveContentProvider("androidx.car.app.connection", 0) } returns null
+        }
+        val noCarContext = object : android.content.ContextWrapper(context) {
+            override fun getPackageManager(): android.content.pm.PackageManager = mockPm
+        }
+        val isolatedScope = TestScope(StandardTestDispatcher(testScheduler))
+        val isolatedProvider = SpeakerTypeProvider(noCarContext, isolatedScope)
+        val isolatedDeviceFlow = MutableStateFlow<OutputDevice>(OutputDevice.ThisPhone)
+        val isolatedRepo = mockk<OutputRepository> {
+            every { activeDevice } returns isolatedDeviceFlow
+        }
+        isolatedProvider.setOutputRepository(isolatedRepo)
+
+        carConnectionTypeLiveData.value = CarConnection.CONNECTION_TYPE_PROJECTION
+        advanceUntilIdle()
+        assertEquals(SpeakerType.OTHER, isolatedProvider.getCurrentType())
+
+        isolatedDeviceFlow.value = OutputDevice.Bluetooth("00:11:22:33:44:55", "Test Headphones", null)
+        advanceUntilIdle()
+        assertEquals(SpeakerType.HEADPHONES, isolatedProvider.getCurrentType())
+
+        isolatedProvider.clear()
     }
 }

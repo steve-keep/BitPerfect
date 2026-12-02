@@ -17,25 +17,41 @@ class SpeakerTypeProvider(
     private val context: Context,
     private val scope: CoroutineScope
 ) {
+    companion object {
+        private const val CAR_CONNECTION_AUTHORITY = "androidx.car.app.connection"
+    }
+
     private var outputRepository: OutputRepository? = null
 
     private val _speakerType = MutableStateFlow(SpeakerType.OTHER)
     val speakerType: StateFlow<SpeakerType> = _speakerType.asStateFlow()
 
     private var isAndroidAutoConnected = false
+    private var carConnection: CarConnection? = null
 
-    private val carConnection = CarConnection(context)
     private val connectionObserver = Observer<Int> { connectionType ->
         isAndroidAutoConnected = connectionType == CarConnection.CONNECTION_TYPE_PROJECTION
         updateSpeakerType()
     }
 
     init {
-        // Observe CarConnection to determine Android Auto state
+        // Observe CarConnection only if the Android Auto connection provider exists on the device,
+        // avoiding "Failed to find provider info for androidx.car.app.connection" log errors.
+        if (hasCarConnectionProvider()) {
+            val connection = CarConnection(context)
+            carConnection = connection
+            // CarConnection.type returns LiveData<Int>. We must observe it on the main thread.
+            scope.launch(Dispatchers.Main) {
+                connection.type.observeForever(connectionObserver)
+            }
+        }
+    }
 
-        // CarConnection.type returns LiveData<Int>. We must observe it on the main thread.
-        scope.launch(Dispatchers.Main) {
-            carConnection.type.observeForever(connectionObserver)
+    private fun hasCarConnectionProvider(): Boolean {
+        return try {
+            context.packageManager.resolveContentProvider(CAR_CONNECTION_AUTHORITY, 0) != null
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -65,8 +81,11 @@ class SpeakerTypeProvider(
     }
 
     fun clear() {
-        scope.launch(Dispatchers.Main) {
-            carConnection.type.removeObserver(connectionObserver)
+        val connection = carConnection
+        if (connection != null) {
+            scope.launch(Dispatchers.Main) {
+                connection.type.removeObserver(connectionObserver)
+            }
         }
         scope.cancel()
     }

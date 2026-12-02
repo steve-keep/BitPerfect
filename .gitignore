@@ -41,6 +41,7 @@ patch_file
 jtagger_src/
 kotlinc/
 *.jar
+!gradle/wrapper/gradle-wrapper.jar
 Test*
 *.py
 
