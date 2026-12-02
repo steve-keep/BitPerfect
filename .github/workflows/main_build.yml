@@ -24,11 +24,18 @@ jobs:
       - name: Ensure Gradle wrapper
         run: |
           chmod +x gradlew
-          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+          if ! ./gradlew --version >/dev/null 2>&1; then
+            echo "Gradle wrapper missing or corrupted; bootstrapping Gradle 8.8..."
             curl -fsSL -o /tmp/gradle-8.8-bin.zip https://services.gradle.org/distributions/gradle-8.8-bin.zip
-            unzip -q /tmp/gradle-8.8-bin.zip -d /tmp
-            /tmp/gradle-8.8/bin/gradle wrapper --gradle-version 8.8
-            rm -rf /tmp/gradle-8.8 /tmp/gradle-8.8-bin.zip
+            unzip -q -o /tmp/gradle-8.8-bin.zip -d /tmp
+            rm -rf /tmp/wrapper-gen
+            mkdir -p /tmp/wrapper-gen
+            touch /tmp/wrapper-gen/settings.gradle
+            /tmp/gradle-8.8/bin/gradle -p /tmp/wrapper-gen wrapper --gradle-version 8.8
+            mkdir -p gradle/wrapper
+            cp /tmp/wrapper-gen/gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.jar
+            rm -rf /tmp/gradle-8.8 /tmp/gradle-8.8-bin.zip /tmp/wrapper-gen
+            ./gradlew --version
           fi
 
       - name: Set Version
