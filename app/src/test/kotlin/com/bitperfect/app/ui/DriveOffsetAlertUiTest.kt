@@ -1,5 +1,11 @@
 package com.bitperfect.app.ui
 
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -10,6 +16,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import com.bitperfect.app.ui.theme.SurfaceContainerLowDark
 import com.bitperfect.app.usb.DriveInfo
 import com.bitperfect.app.usb.DriveStatus
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -114,5 +121,28 @@ class DriveOffsetAlertUiTest {
 
         assertTrue(enterClicked)
         assertTrue(calibrateClicked)
+    }
+
+    @Test
+    fun dialogUsesDarkBackgroundEvenInsideLightTheme() {
+        composeTestRule.setContent {
+            MaterialTheme(colorScheme = lightColorScheme(surface = Color.White, background = Color.White)) {
+                UnknownDriveOffsetDialog(
+                    driveInfo = testDrive,
+                    onSaveManualOffset = {},
+                    onStartCalibration = {},
+                    onDismiss = {}
+                )
+            }
+        }
+
+        composeTestRule.onNodeWithTag("unknown_offset_dialog")
+            .assertIsDisplayed()
+            .assert(
+                SemanticsMatcher("uses dark mode container color") { node ->
+                    val bgColor = node.config[DialogContainerColorKey]
+                    bgColor == SurfaceContainerLowDark && bgColor.luminance() < 0.1f
+                }
+            )
     }
 }

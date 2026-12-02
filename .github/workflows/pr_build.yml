@@ -97,7 +97,7 @@ jobs:
           fi
 
       - name: Run unit and Robolectric integration tests with coverage
-        run: ./gradlew test jacocoTestReport jacocoTestCoverageVerification --stacktrace || exit 1
+        run: ./gradlew test jacocoTestReport jacocoTestCoverageVerification -PgithubBuild=true --stacktrace || exit 1
 
       - name: Publish test results
         uses: mikepenz/action-junit-report@v4

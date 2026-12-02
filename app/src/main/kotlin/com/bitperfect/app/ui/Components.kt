@@ -1,7 +1,12 @@
 package com.bitperfect.app.ui
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.FlingBehavior
+import androidx.compose.foundation.gestures.ScrollableDefaults
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.snapping.SnapLayoutInfoProvider
 import androidx.compose.foundation.gestures.snapping.SnapPosition
 import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
@@ -21,16 +26,25 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.*
-import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.foundation.gestures.awaitEachGesture
-import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.semantics.scrollBy
+import androidx.compose.ui.semantics.scrollToIndex
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -39,6 +53,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontFamily
@@ -49,6 +68,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
+import coil.request.ImageRequest
+import coil.size.Precision
 import com.bitperfect.app.usb.DriveStatus
 import com.bitperfect.app.R
 import com.bitperfect.app.library.AlbumInfo
@@ -70,7 +91,6 @@ import androidx.compose.ui.graphics.asImageBitmap
 import coil.compose.SubcomposeAsyncImage
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Pause
@@ -78,22 +98,162 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Eject
 import androidx.compose.animation.animateColor
 import androidx.compose.animation.core.*
-import androidx.compose.ui.draw.blur
-import coil.compose.SubcomposeAsyncImage
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 
-@OptIn(ExperimentalFoundationApi::class)
+private const val HORIZONTAL_LOCK_BIAS = 1.25f
 
-private
+private fun Modifier.axisLockedHorizontalScroll(
+    state: LazyListState,
+    flingBehavior: FlingBehavior
+): Modifier = composed {
+    val scope = rememberCoroutineScope()
+    this
+        .semantics {
+            scrollBy { x, _ ->
+                if (x != 0f) {
+                    state.dispatchRawDelta(x)
+                    true
+                } else {
+                    false
+                }
+            }
+            scrollToIndex { targetIndex ->
+                if (targetIndex in 0 until state.layoutInfo.totalItemsCount) {
+                    scope.launch { state.scrollToItem(targetIndex) }
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        .pointerInput(state, flingBehavior) {
+            val touchSlop = viewConfiguration.touchSlop
+            val maxVelocity = viewConfiguration.maximumFlingVelocity
+            val velocityTracker = VelocityTracker()
+
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                var activePointerId = down.id
+                val startPos = down.position
+                var lockedHorizontal = false
+                var dragChannel: Channel<Float>? = null
+
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Main)
+                        val change = event.changes.firstOrNull { it.id == activePointerId }
+                            ?: event.changes.firstOrNull { it.pressed }?.also {
+                                activePointerId = it.id
+                            }
+                            ?: break
+
+                        if (change.isConsumed) break
+
+                        if (!change.pressed) {
+                            if (lockedHorizontal) {
+                                val velocityX = velocityTracker.calculateVelocity(
+                                    Velocity(maxVelocity, maxVelocity)
+                                ).x
+                                dragChannel?.trySend(Float.NaN)
+                                dragChannel?.close()
+                                dragChannel = null
+                                scope.launch {
+                                    state.scroll(MutatePriority.UserInput) {
+                                        with(flingBehavior) {
+                                            performFling(-velocityX)
+                                        }
+                                    }
+                                }
+                            }
+                            break
+                        }
+
+                        val delta = change.positionChange()
+                        if (!lockedHorizontal) {
+                            val totalDx = change.position.x - startPos.x
+                            val totalDy = change.position.y - startPos.y
+                            if (abs(totalDx) >= touchSlop || abs(totalDy) >= touchSlop) {
+                                if (abs(totalDx) > abs(totalDy) * HORIZONTAL_LOCK_BIAS) {
+                                    lockedHorizontal = true
+                                    velocityTracker.resetTracking()
+                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                    change.consume()
+
+                                    val channel = Channel<Float>(Channel.UNLIMITED)
+                                    dragChannel = channel
+                                    scope.launch {
+                                        state.scroll(MutatePriority.UserInput) {
+                                            while (isActive) {
+                                                val step = channel.receive()
+                                                if (step.isNaN()) break
+                                                scrollBy(step)
+                                            }
+                                        }
+                                    }
+                                    if (delta.x != 0f) {
+                                        channel.trySend(-delta.x)
+                                    }
+                                } else {
+                                    // Vertical or steep diagonal gesture: yield immediately to parent LazyColumn
+                                    break
+                                }
+                            }
+                        } else {
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
+                            change.consume()
+                            if (delta.x != 0f) {
+                                dragChannel?.trySend(-delta.x)
+                            }
+                        }
+                    }
+                } finally {
+                    dragChannel?.trySend(Float.NaN)
+                    dragChannel?.close()
+                }
+            }
+        }
+}
+
 @Composable
-fun <T> Sliderow(
+private fun CoverThumbnail(
+    modelData: Any?,
+    contentDescription: String?,
+    targetSizeDp: Dp,
+    modifier: Modifier = Modifier,
+    contentScale: ContentScale = ContentScale.Crop
+) {
+    val context = LocalContext.current
+    val targetSizePx = with(LocalDensity.current) { targetSizeDp.roundToPx() }.coerceAtLeast(64)
+    val request = remember(context, modelData, targetSizePx) {
+        ImageRequest.Builder(context)
+            .data(modelData)
+            .size(targetSizePx)
+            .precision(Precision.INEXACT)
+            .crossfade(false)
+            .diskCachePolicy(CachePolicy.ENABLED)
+            .build()
+    }
+    AsyncImage(
+        model = request,
+        contentDescription = contentDescription,
+        modifier = modifier,
+        contentScale = contentScale,
+        placeholder = ColorPainter(Color(0xFF141414)),
+        error = ColorPainter(Color(0xFF141414))
+    )
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun <T> Sliderow(
     items: List<T>,
     modifier: Modifier = Modifier,
     state: LazyListState = rememberLazyListState(),
+    key: ((T) -> Any)? = null,
     contentPadding: PaddingValues = PaddingValues(0.dp),
     horizontalArrangement: Arrangement.Horizontal = Arrangement.spacedBy(0.dp),
     itemContent: @Composable (T) -> Unit
@@ -104,13 +264,14 @@ fun <T> Sliderow(
     val flingBehavior = rememberSnapFlingBehavior(snappingLayout)
 
     LazyRow(
-        modifier = modifier,
+        modifier = modifier.axisLockedHorizontalScroll(state, flingBehavior),
         state = state,
+        userScrollEnabled = false,
         contentPadding = contentPadding,
         horizontalArrangement = horizontalArrangement,
         flingBehavior = flingBehavior
     ) {
-        items(items) { item ->
+        items(items = items, key = key) { item ->
             itemContent(item)
         }
     }
@@ -712,27 +873,34 @@ fun LibrarySection(
     onAlbumClick: (AlbumInfo) -> Unit = {},
     onArtistClick: (String) -> Unit = {}
 ) {
-    val isConfigured by viewModel.isOutputFolderConfigured.collectAsState()
-    val searchQuery by viewModel.searchQuery.collectAsState()
-    val filteredArtists by viewModel.filteredArtists.collectAsState()
-    val recentlyPlayedAlbums by viewModel.recentlyPlayedAlbums.collectAsState()
-    val rediscoverAlbums by viewModel.rediscoverAlbums.collectAsState()
-    val latestRippedAlbums by viewModel.latestRippedAlbums.collectAsState()
+    val isConfigured by viewModel.isOutputFolderConfigured.collectAsStateWithLifecycle()
+    val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
+    val filteredArtists by viewModel.filteredArtists.collectAsStateWithLifecycle()
+    val recentlyPlayedAlbums by viewModel.recentlyPlayedAlbums.collectAsStateWithLifecycle()
+    val rediscoverAlbums by viewModel.rediscoverAlbums.collectAsStateWithLifecycle()
+    val latestRippedAlbums by viewModel.latestRippedAlbums.collectAsStateWithLifecycle()
 
     val focusManager = LocalFocusManager.current
-    val configuration = androidx.compose.ui.platform.LocalConfiguration.current
-    val screenWidth = configuration.screenWidthDp.dp
+    val verticalListState = rememberLazyListState()
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .pointerInput(Unit) {
-                awaitEachGesture {
-                    awaitFirstDown(pass = PointerEventPass.Main)
-                    focusManager.clearFocus()
-                }
-            }
-    ) {
+    LaunchedEffect(verticalListState.isScrollInProgress) {
+        if (verticalListState.isScrollInProgress) {
+            focusManager.clearFocus()
+        }
+    }
+
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val availableWidth = maxWidth
+        val defaultAlbumWidth = remember(availableWidth) {
+            ((availableWidth - 72.dp) / 3.5f).coerceAtLeast(72.dp)
+        }
+        val heroItemWidth = remember(defaultAlbumWidth) {
+            (defaultAlbumWidth * 3) + 32.dp
+        }
+        val wideAlbumWidth = remember(defaultAlbumWidth) {
+            (defaultAlbumWidth * 2) + 16.dp
+        }
+
         if (!isConfigured) {
             Box(Modifier.fillMaxSize()) {
                 Text(
@@ -743,10 +911,13 @@ fun LibrarySection(
             }
         } else {
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 0.dp)
+                state = verticalListState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag("library_vertical_list"),
+                contentPadding = PaddingValues(bottom = 24.dp)
             ) {
-                item {
+                item(key = "search_bar", contentType = "search_bar") {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { viewModel.searchQuery.value = it },
@@ -772,7 +943,7 @@ fun LibrarySection(
                 }
 
                 if (filteredArtists.isEmpty()) {
-                    item {
+                    item(key = "empty_state", contentType = "empty_state") {
                         Box(Modifier.fillParentMaxSize()) {
                             Column(
                                 modifier = Modifier
@@ -797,75 +968,65 @@ fun LibrarySection(
                     }
                 } else {
                     if (searchQuery.isBlank() && latestRippedAlbums.isNotEmpty()) {
-                        item {
-                            val albumWidth = (screenWidth - 72.dp) / 3.5f
-                            val itemWidth = (albumWidth * 3) + 32.dp // Width of 3 albums + 2 gaps (16.dp each)
-
+                        item(key = "latest_ripped_carousel", contentType = "hero_carousel") {
+                            val heroRowState = rememberLazyListState()
                             Sliderow(
                                 items = latestRippedAlbums,
+                                state = heroRowState,
+                                key = { (_, album) -> "hero_${album.id}" },
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(top = 16.dp, bottom = 16.dp),
+                                    .padding(top = 16.dp, bottom = 16.dp)
+                                    .testTag("latest_ripped_row"),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                                 contentPadding = PaddingValues(horizontal = 16.dp)
                             ) { (artist, album) ->
                                 Box(
                                     modifier = Modifier
-                                        .width(itemWidth)
+                                        .width(heroItemWidth)
                                         .aspectRatio(2.2f)
                                         .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0xFF141414))
                                         .clickable { onAlbumClick(album) }
                                 ) {
-                                    // Blurred background
-                                    AsyncImage(
-                                        model = coil.request.ImageRequest.Builder(androidx.compose.ui.platform.LocalContext.current)
-                                            .data(album.artUri)
-                                            .crossfade(true)
-                                            .diskCachePolicy(CachePolicy.ENABLED)
-                                            .build(),
+                                    CoverThumbnail(
+                                        modelData = album.artUri,
                                         contentDescription = null,
+                                        targetSizeDp = 72.dp,
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .blur(20.dp),
-                                        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                        placeholder = ColorPainter(Color(0xFF141414)),
-                                        error = ColorPainter(Color(0xFF141414))
+                                            .alpha(0.35f)
                                     )
 
-                                    // Dark overlay to ensure text readability
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .drawBehind {
                                                 drawRect(
                                                     brush = Brush.horizontalGradient(
-                                                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.6f))
+                                                        colors = listOf(
+                                                            Color.Black.copy(alpha = 0.25f),
+                                                            Color.Black.copy(alpha = 0.72f)
+                                                        )
                                                     )
                                                 )
                                             }
                                     )
 
-                                    // Foreground content
                                     Row(
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .padding(16.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        AsyncImage(
-                                            model = coil.request.ImageRequest.Builder(androidx.compose.ui.platform.LocalContext.current)
-                                                .data(album.artUri)
-                                                .crossfade(true)
-                                                .diskCachePolicy(CachePolicy.ENABLED)
-                                                .build(),
+                                        CoverThumbnail(
+                                            modelData = album.artUri,
                                             contentDescription = album.title,
+                                            targetSizeDp = 128.dp,
                                             modifier = Modifier
                                                 .fillMaxHeight()
                                                 .aspectRatio(1f)
-                                                .clip(RoundedCornerShape(8.dp)),
-                                            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                            placeholder = ColorPainter(Color(0xFF141414)),
-                                            error = ColorPainter(Color(0xFF141414))
+                                                .clip(RoundedCornerShape(8.dp))
                                         )
 
                                         Spacer(modifier = Modifier.width(16.dp))
@@ -896,91 +1057,55 @@ fun LibrarySection(
                         }
                     }
 
-
                     if (searchQuery.isBlank() && recentlyPlayedAlbums.isNotEmpty()) {
-                        stickyHeader(key = "recently_played_header") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(MaterialTheme.colorScheme.background)
-                                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                            ) {
+                        item(key = "recently_played_section", contentType = "album_row_section") {
+                            val rowState = rememberLazyListState()
+                            val flingBehavior = ScrollableDefaults.flingBehavior()
+                            Column(modifier = Modifier.fillMaxWidth()) {
                                 Text(
                                     text = "Recently Played",
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onBackground
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                                 )
-                            }
-                        }
-                        item {
-                            val itemWidth = (screenWidth - 72.dp) / 3.5f
-
-                            androidx.compose.foundation.lazy.LazyRow(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                contentPadding = PaddingValues(horizontal = 16.dp)
-                            ) {
-                                items(recentlyPlayedAlbums) { item ->
-                                    when (item) {
-                                        is com.bitperfect.app.library.RecentlyPlayedItem.AlbumItem -> {
-                                            Column(
-                                                modifier = Modifier
-                                                    .width(itemWidth)
-                                                    .clickable { onAlbumClick(item.album) },
-                                                horizontalAlignment = Alignment.CenterHorizontally
-                                            ) {
-                                                AsyncImage(
-                                                    model = coil.request.ImageRequest.Builder(androidx.compose.ui.platform.LocalContext.current)
-                                                        .data(item.album.artUri)
-                                                        .crossfade(true)
-                                                        .diskCachePolicy(CachePolicy.ENABLED)
-                                                        .build(),
-                                                    contentDescription = item.album.title,
-                                                    modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp)),
-                                                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                                    placeholder = ColorPainter(Color(0xFF141414)),
-                                                    error = ColorPainter(Color(0xFF141414))
-                                                )
-                                                Text(
-                                                    text = item.album.title,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = TextSecondary,
-                                                    minLines = 2,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.padding(top = 4.dp)
-                                                )
+                                LazyRow(
+                                    state = rowState,
+                                    userScrollEnabled = false,
+                                    flingBehavior = flingBehavior,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 16.dp)
+                                        .axisLockedHorizontalScroll(rowState, flingBehavior)
+                                        .testTag("recently_played_row"),
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    contentPadding = PaddingValues(horizontal = 16.dp)
+                                ) {
+                                    items(
+                                        items = recentlyPlayedAlbums,
+                                        key = { item ->
+                                            when (item) {
+                                                is com.bitperfect.app.library.RecentlyPlayedItem.AlbumItem -> "recent_album_${item.album.id}"
+                                                is com.bitperfect.app.library.RecentlyPlayedItem.ArtistGroupItem -> "recent_artist_${item.artistName}"
                                             }
                                         }
-                                        is com.bitperfect.app.library.RecentlyPlayedItem.ArtistGroupItem -> {
-                                            Column(
-                                                modifier = Modifier
-                                                    .width(itemWidth)
-                                                    .clickable { onArtistClick(item.artistName) },
-                                                horizontalAlignment = Alignment.CenterHorizontally
-                                            ) {
-                                                AsyncImage(
-                                                    model = coil.request.ImageRequest.Builder(androidx.compose.ui.platform.LocalContext.current)
-                                                        .data(item.thumbnailUrl)
-                                                        .crossfade(true)
-                                                        .diskCachePolicy(CachePolicy.ENABLED)
-                                                        .build(),
-                                                    contentDescription = item.artistName,
-                                                    modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(androidx.compose.foundation.shape.CircleShape),
-                                                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                                    placeholder = ColorPainter(Color(0xFF141414)),
-                                                    error = ColorPainter(Color(0xFF141414))
+                                    ) { item ->
+                                        when (item) {
+                                            is com.bitperfect.app.library.RecentlyPlayedItem.AlbumItem -> {
+                                                AlbumGridTile(
+                                                    title = item.album.title,
+                                                    artModel = item.album.artUri,
+                                                    width = defaultAlbumWidth,
+                                                    isCircular = false,
+                                                    onClick = { onAlbumClick(item.album) }
                                                 )
-                                                Text(
-                                                    text = item.artistName,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = TextSecondary,
-                                                    minLines = 2,
-                                                    maxLines = 2,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.padding(top = 4.dp)
+                                            }
+                                            is com.bitperfect.app.library.RecentlyPlayedItem.ArtistGroupItem -> {
+                                                AlbumGridTile(
+                                                    title = item.artistName,
+                                                    artModel = item.thumbnailUrl,
+                                                    width = defaultAlbumWidth,
+                                                    isCircular = true,
+                                                    onClick = { onArtistClick(item.artistName) }
                                                 )
                                             }
                                         }
@@ -990,60 +1115,39 @@ fun LibrarySection(
                         }
                     }
 
-
                     if (searchQuery.isBlank() && rediscoverAlbums.isNotEmpty()) {
-                        stickyHeader(key = "rediscover_header") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(MaterialTheme.colorScheme.background)
-                                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                            ) {
+                        item(key = "rediscover_section", contentType = "album_row_section") {
+                            val rowState = rememberLazyListState()
+                            val flingBehavior = ScrollableDefaults.flingBehavior()
+                            Column(modifier = Modifier.fillMaxWidth()) {
                                 Text(
                                     text = "Rediscover",
                                     style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onBackground
+                                    color = MaterialTheme.colorScheme.onBackground,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                                 )
-                            }
-                        }
-                        item {
-                            val itemWidth = (screenWidth - 72.dp) / 3.5f
-
-                            androidx.compose.foundation.lazy.LazyRow(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(bottom = 16.dp),
-                                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                                contentPadding = PaddingValues(horizontal = 16.dp)
-                            ) {
-                                items(rediscoverAlbums) { pair ->
-                                    val album = pair.second
-                                    Column(
-                                        modifier = Modifier
-                                            .width(itemWidth)
-                                            .clickable { onAlbumClick(album) },
-                                        horizontalAlignment = Alignment.CenterHorizontally
-                                    ) {
-                                        AsyncImage(
-                                            model = coil.request.ImageRequest.Builder(androidx.compose.ui.platform.LocalContext.current)
-                                                .data(album.artUri)
-                                                .crossfade(true)
-                                                .diskCachePolicy(CachePolicy.ENABLED)
-                                                .build(),
-                                            contentDescription = album.title,
-                                            modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp)),
-                                            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                            placeholder = ColorPainter(Color(0xFF141414)),
-                                            error = ColorPainter(Color(0xFF141414))
-                                        )
-                                        Text(
-                                            text = album.title,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = TextSecondary,
-                                            minLines = 2,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(top = 4.dp)
+                                LazyRow(
+                                    state = rowState,
+                                    userScrollEnabled = false,
+                                    flingBehavior = flingBehavior,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(bottom = 16.dp)
+                                        .axisLockedHorizontalScroll(rowState, flingBehavior)
+                                        .testTag("rediscover_row"),
+                                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                                    contentPadding = PaddingValues(horizontal = 16.dp)
+                                ) {
+                                    items(
+                                        items = rediscoverAlbums,
+                                        key = { (_, album) -> "rediscover_${album.id}" }
+                                    ) { (_, album) ->
+                                        AlbumGridTile(
+                                            title = album.title,
+                                            artModel = album.artUri,
+                                            width = defaultAlbumWidth,
+                                            isCircular = false,
+                                            onClick = { onAlbumClick(album) }
                                         )
                                     }
                                 }
@@ -1051,65 +1155,45 @@ fun LibrarySection(
                         }
                     }
 
-                    filteredArtists.forEach { artist ->
-                        stickyHeader(key = "artist_${artist.id}") {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(MaterialTheme.colorScheme.background)
-                                    .padding(horizontal = 16.dp, vertical = 8.dp)
-                            ) {
-                                Text(
-                                    text = artist.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = MaterialTheme.colorScheme.onBackground
-                                )
-                            }
-                        }
-                        item {
-                            val defaultWidth = (screenWidth - 72.dp) / 3.5f
-                            val itemWidth = if (artist.albums.size < 3) {
-                                (defaultWidth * 2) + 16.dp
-                            } else {
-                                defaultWidth
-                            }
+                    items(
+                        items = filteredArtists,
+                        key = { artist -> "artist_${artist.id}" },
+                        contentType = { "album_row_section" }
+                    ) { artist ->
+                        val rowState = rememberLazyListState()
+                        val flingBehavior = ScrollableDefaults.flingBehavior()
+                        val itemWidth = if (artist.albums.size < 3) wideAlbumWidth else defaultAlbumWidth
 
-                            androidx.compose.foundation.lazy.LazyRow(
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = artist.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                            )
+                            LazyRow(
+                                state = rowState,
+                                userScrollEnabled = false,
+                                flingBehavior = flingBehavior,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(bottom = 16.dp),
+                                    .padding(bottom = 16.dp)
+                                    .axisLockedHorizontalScroll(rowState, flingBehavior)
+                                    .testTag("artist_row_${artist.id}"),
                                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                                 contentPadding = PaddingValues(horizontal = 16.dp)
                             ) {
-                                items(artist.albums) { album ->
-                                    Column(
-                                        modifier = Modifier
-                                            .width(itemWidth)
-                                            .clickable { onAlbumClick(album) },
-                                        horizontalAlignment = Alignment.CenterHorizontally
-                                    ) {
-                                        AsyncImage(
-                                            model = coil.request.ImageRequest.Builder(androidx.compose.ui.platform.LocalContext.current)
-                                                .data(album.artUri)
-                                                .crossfade(true)
-                                                .diskCachePolicy(CachePolicy.ENABLED)
-                                                .build(),
-                                            contentDescription = album.title,
-                                            modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(8.dp)),
-                                            contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                            placeholder = ColorPainter(Color(0xFF141414)),
-                                            error = ColorPainter(Color(0xFF141414))
-                                        )
-                                        Text(
-                                            text = album.title,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = TextSecondary,
-                                            minLines = 2,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.padding(top = 4.dp)
-                                        )
-                                    }
+                                items(
+                                    items = artist.albums,
+                                    key = { album -> album.id }
+                                ) { album ->
+                                    AlbumGridTile(
+                                        title = album.title,
+                                        artModel = album.artUri,
+                                        width = itemWidth,
+                                        isCircular = false,
+                                        onClick = { onAlbumClick(album) }
+                                    )
                                 }
                             }
                         }
@@ -1117,6 +1201,42 @@ fun LibrarySection(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun AlbumGridTile(
+    title: String,
+    artModel: Any?,
+    width: Dp,
+    isCircular: Boolean,
+    onClick: () -> Unit
+) {
+    val clipShape = if (isCircular) androidx.compose.foundation.shape.CircleShape else RoundedCornerShape(8.dp)
+    Column(
+        modifier = Modifier
+            .width(width)
+            .clickable(onClick = onClick),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        CoverThumbnail(
+            modelData = artModel,
+            contentDescription = title,
+            targetSizeDp = width,
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(clipShape)
+        )
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary,
+            minLines = 2,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 4.dp)
+        )
     }
 }
 

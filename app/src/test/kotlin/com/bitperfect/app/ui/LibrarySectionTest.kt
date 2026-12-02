@@ -2,9 +2,16 @@ package com.bitperfect.app.ui
 
 
 
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Rule
 import org.junit.Test
@@ -83,5 +90,80 @@ class LibrarySectionTest {
 
         composeTestRule.onNodeWithText("Test Artist").assertIsDisplayed()
         composeTestRule.onNodeWithText("Test Album").assertIsDisplayed()
+    }
+
+    @Test
+    fun verifyDiagonalAndHorizontalScrollingInLibrarySection() = runTest {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val settingsManager = com.bitperfect.core.utils.SettingsManager(application)
+        settingsManager.outputFolderUri = null
+
+        val fakeFactory = object : com.bitperfect.app.player.PlayerRepository.MediaControllerFactory {
+            override fun build(context: android.content.Context, token: androidx.media3.session.SessionToken) =
+                com.google.common.util.concurrent.Futures.immediateFuture(
+                    org.mockito.Mockito.mock(androidx.media3.session.MediaController::class.java)
+                )
+        }
+        val playerRepo = com.bitperfect.app.player.PlayerRepository(application, fakeFactory)
+        val viewModel = AppViewModel(
+            application = application,
+            playerRepository = playerRepo,
+            outputRepository = fakeOutputRepository(application, playerRepo),
+            ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+            enablePreviewSampleLibrary = true
+        )
+
+        composeTestRule.setContent {
+            LibrarySection(viewModel = viewModel)
+        }
+
+        composeTestRule.mainClock.advanceTimeBy(1000)
+        composeTestRule.waitForIdle()
+
+        // Horizontal touch swipe on the hero carousel should scroll horizontally past the first card
+        val firstHeroAlbum = viewModel.latestRippedAlbums.value[0].second
+        composeTestRule.onNodeWithText(firstHeroAlbum.title).assertIsDisplayed()
+        composeTestRule.onNode(hasTestTag("latest_ripped_row"))
+            .performTouchInput { swipeLeft() }
+        composeTestRule.waitForIdle()
+        val anyLaterHeroDisplayed = viewModel.latestRippedAlbums.value.drop(1).any { (_, album) ->
+            runCatching {
+                composeTestRule.onNodeWithText(album.title).assertIsDisplayed()
+                true
+            }.getOrDefault(false)
+        }
+        org.junit.Assert.assertTrue("Expected hero carousel to scroll to a later album", anyLaterHeroDisplayed)
+
+        // Diagonal-vertical touch gesture starting directly on top of a horizontal row should yield to vertical scroll
+        val recentNodeBefore = composeTestRule.onNode(hasTestTag("recently_played_row")).fetchSemanticsNode()
+        val recentTopBefore = recentNodeBefore.positionInRoot.y
+        composeTestRule.onNode(hasTestTag("recently_played_row"))
+            .performTouchInput {
+                val start = Offset(recentNodeBefore.size.width * 0.5f, recentNodeBefore.size.height * 0.5f)
+                down(start)
+                moveBy(Offset(20f, -220f))
+                up()
+            }
+        composeTestRule.waitForIdle()
+        val recentTopAfter = composeTestRule.onNode(hasTestTag("recently_played_row")).fetchSemanticsNode().positionInRoot.y
+        org.junit.Assert.assertTrue(
+            "Expected diagonal-vertical swipe to scroll vertically (top moved from $recentTopBefore to $recentTopAfter)",
+            recentTopAfter < recentTopBefore
+        )
+
+        // Scroll horizontally via semantics to the last album of the first artist
+        val firstArtist = viewModel.artists.value.first()
+        composeTestRule.onNode(hasTestTag("library_vertical_list"))
+            .performScrollToNode(hasText(firstArtist.name))
+        val firstRowTag = "artist_row_${firstArtist.id}"
+        composeTestRule.onNode(hasTestTag(firstRowTag))
+            .performScrollToNode(hasText(firstArtist.albums.last().title))
+        composeTestRule.onNodeWithText(firstArtist.albums.last().title).assertIsDisplayed()
+
+        // Scroll vertically all the way to the last artist
+        val lastArtist = viewModel.artists.value.last()
+        composeTestRule.onNode(hasTestTag("library_vertical_list"))
+            .performScrollToNode(hasText(lastArtist.name))
+        composeTestRule.onNodeWithText(lastArtist.name).assertIsDisplayed()
     }
 }

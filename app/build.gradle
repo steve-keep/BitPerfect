@@ -37,6 +37,9 @@ android {
 
     buildTypes {
         debug {
+            def isGitHubBuild = System.getenv("GITHUB_ACTIONS") == "true" ||
+                project.hasProperty("githubBuild")
+            buildConfigField "boolean", "SHOW_PREVIEW_SAMPLE_LIBRARY", "${!isGitHubBuild}"
             signingConfig signingConfigs.debug
             minifyEnabled true
             shrinkResources true
@@ -44,6 +47,7 @@ android {
             testCoverageEnabled true
         }
         release {
+            buildConfigField "boolean", "SHOW_PREVIEW_SAMPLE_LIBRARY", "false"
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'

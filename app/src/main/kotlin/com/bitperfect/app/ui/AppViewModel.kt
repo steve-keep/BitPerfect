@@ -103,8 +103,11 @@ open class AppViewModel(
     private val ioDispatcher: CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO,
     private val lookupMusicBrainz: suspend (DiscToc) -> DiscMetadata? = { MusicBrainzRepository(application).lookup(it) },
     private val artworkResolver: com.bitperfect.core.services.ArtworkResolver = com.bitperfect.core.services.ArtworkResolverImpl(application),
-    private val driveOffsetRepository: DriveOffsetRepository = DriveOffsetRepository(application)
+    private val driveOffsetRepository: DriveOffsetRepository = DriveOffsetRepository(application),
+    private val enablePreviewSampleLibrary: Boolean = com.bitperfect.app.BuildConfig.SHOW_PREVIEW_SAMPLE_LIBRARY && !isRobolectricEnvironment()
 ) : AndroidViewModel(application) {
+
+    private var previewSampleData: com.bitperfect.app.library.PreviewSampleLibraryData? = null
 
     private val settingsManager = SettingsManager(application)
 
@@ -739,6 +742,12 @@ open class AppViewModel(
 
     fun shuffleAndPlayArtist() {
         val artist = _selectedArtist.value ?: return
+        if (com.bitperfect.app.library.PreviewSampleLibrary.isSampleId(artist.id)) {
+            viewModelScope.launch {
+                _uiEvent.emit("Sample preview artist — select a music folder or connect a CD drive to play audio")
+            }
+            return
+        }
         viewModelScope.launch {
             val allTracks = mutableListOf<TrackInfo>()
             for (album in artist.albums) {
@@ -755,11 +764,36 @@ open class AppViewModel(
 
 
 
+    private suspend fun applyPreviewSampleLibrary() {
+        _isOutputFolderConfigured.value = true
+        val sample = previewSampleData ?: com.bitperfect.app.library.PreviewSampleLibrary.build(getApplication()).also {
+            previewSampleData = it
+        }
+        _artists.value = sample.artists
+        _totalTracks.value = sample.totalTracks
+        _totalAlbumsCount.value = sample.totalAlbums
+        _recentlyPlayedAlbums.value = sample.recentlyPlayed
+        _rediscoverAlbums.value = sample.rediscover
+        _latestRippedAlbums.value = sample.latestRipped
+
+        val albumId = _selectedAlbumId.value
+        if (albumId != null && _trackListViewState.value == null) {
+            reloadTracksInternal(albumId, sample.artists)
+        }
+    }
+
     fun loadLibraryLists() {
         val uriString = settingsManager.outputFolderUri
+        if (uriString.isNullOrBlank() && enablePreviewSampleLibrary) {
+            return
+        }
 
         viewModelScope.launch(ioDispatcher) {
             val loadedArtists = libraryRepository.getLibrary(uriString)
+            if (loadedArtists.isEmpty() && enablePreviewSampleLibrary) {
+                applyPreviewSampleLibrary()
+                return@launch
+            }
             _artists.value = loadedArtists
 
             _totalTracks.value = libraryRepository.getTotalTracks(uriString)
@@ -815,10 +849,21 @@ open class AppViewModel(
 
     fun loadLibrary() {
         val uriString = settingsManager.outputFolderUri
+        if (uriString.isNullOrBlank() && enablePreviewSampleLibrary) {
+            viewModelScope.launch(ioDispatcher) {
+                applyPreviewSampleLibrary()
+            }
+            return
+        }
+
         _isOutputFolderConfigured.value = !uriString.isNullOrBlank()
 
         viewModelScope.launch(ioDispatcher) {
             val loadedArtists = libraryRepository.getLibrary(uriString)
+            if (loadedArtists.isEmpty() && enablePreviewSampleLibrary) {
+                applyPreviewSampleLibrary()
+                return@launch
+            }
             _artists.value = loadedArtists
 
             _totalTracks.value = libraryRepository.getTotalTracks(uriString)
@@ -847,6 +892,13 @@ open class AppViewModel(
         _selectedArtistThumbnail.value = null
         _selectedArtistBio.value = null
         if (artist != null) {
+            val sample = previewSampleData
+            if (sample != null && com.bitperfect.app.library.PreviewSampleLibrary.isSampleId(artist.id)) {
+                _selectedArtistThumbnail.value = sample.artistThumbnails[artist.name]
+                _selectedArtistBio.value = sample.artistBios[artist.name]
+                _similarArtists.value = sample.artists.filter { it.id != artist.id }.take(4)
+                return
+            }
             viewModelScope.launch(ioDispatcher) {
                 val thumbnailUrl = libraryRepository.getArtistThumbnailUrl(artist.name, settingsManager.outputFolderUri)
                 _selectedArtistThumbnail.value = thumbnailUrl
@@ -862,7 +914,13 @@ open class AppViewModel(
     }
 
     private suspend fun reloadTracksInternal(albumId: Long, artists: List<ArtistInfo>) {
-        val tracksPair = libraryRepository.getTracksForAlbum(albumId, settingsManager.outputFolderUri)
+        val sample = previewSampleData
+        val tracksPair = if (sample != null && com.bitperfect.app.library.PreviewSampleLibrary.isSampleId(albumId)) {
+            val sampleTracks = sample.tracksByAlbumId[albumId].orEmpty()
+            Pair(sampleTracks, sampleTracks.size)
+        } else {
+            libraryRepository.getTracksForAlbum(albumId, settingsManager.outputFolderUri)
+        }
         val albumTracks = tracksPair.first
         val expectedTrackCount = tracksPair.second
 
@@ -1142,6 +1200,12 @@ open class AppViewModel(
     }
 
     fun playAlbum(tracks: List<TrackInfo>) {
+        if (tracks.isNotEmpty() && com.bitperfect.app.library.PreviewSampleLibrary.isSampleId(tracks.first().albumId)) {
+            viewModelScope.launch {
+                _uiEvent.emit("Sample preview album — select a music folder or connect a CD drive to play audio")
+            }
+            return
+        }
         _playingTracks.value = tracks
         viewModelScope.launch {
             outputRepository.takeOverAndPlay(tracks, 0)
@@ -1149,6 +1213,12 @@ open class AppViewModel(
     }
 
     fun playTrack(tracks: List<TrackInfo>, index: Int) {
+        if (tracks.isNotEmpty() && com.bitperfect.app.library.PreviewSampleLibrary.isSampleId(tracks.first().albumId)) {
+            viewModelScope.launch {
+                _uiEvent.emit("Sample preview track — select a music folder or connect a CD drive to play audio")
+            }
+            return
+        }
         _playingTracks.value = tracks
         viewModelScope.launch {
             outputRepository.takeOverAndPlay(tracks, index)
@@ -1385,6 +1455,10 @@ open class AppViewModel(
     companion object {
         const val MIN_DRIVE_OFFSET = -10000
         const val MAX_DRIVE_OFFSET = 10000
+
+        internal fun isRobolectricEnvironment(): Boolean {
+            return android.os.Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
+        }
 
         fun parseDriveOffsetInput(raw: String): Int? {
             val trimmed = raw.trim()

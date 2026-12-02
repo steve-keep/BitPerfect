@@ -661,55 +661,54 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
-            }
-
-            val pendingOffsetDrive = unknownOffsetDrive
-            if (
-                showUnknownOffsetDialog &&
-                pendingOffsetDrive != null &&
-                currentRoute != AppRoutes.Calibration &&
-                !isRipping
-            ) {
-                UnknownDriveOffsetDialog(
-                    driveInfo = pendingOffsetDrive,
-                    onSaveManualOffset = { offset ->
-                        appViewModel.saveManualDriveOffset(
-                            pendingOffsetDrive.vendor,
-                            pendingOffsetDrive.model,
-                            offset
-                        )
-                    },
-                    onStartCalibration = {
-                        appViewModel.dismissUnknownOffsetDialog()
-                        navController.navigate(AppRoutes.Calibration)
-                    },
-                    onDismiss = {
-                        appViewModel.dismissUnknownOffsetDialog()
-                    }
-                )
-            }
-
-            if (showOutputSheet) {
-                ModalBottomSheet(
-                    onDismissRequest = { appViewModel.closeOutputDeviceSheet() },
-                    sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-                    containerColor = androidx.compose.ui.graphics.Color(0xFF121212),
-                    dragHandle = null
+                val pendingOffsetDrive = unknownOffsetDrive
+                if (
+                    showUnknownOffsetDialog &&
+                    pendingOffsetDrive != null &&
+                    currentRoute != AppRoutes.Calibration &&
+                    !isRipping
                 ) {
-                    val isDiscovering by appViewModel.isDiscovering.collectAsState()
-                    val wiimVolume by appViewModel.wiimVolume.collectAsState()
-                    val usbDacVolume by appViewModel.usbDacVolume.collectAsState()
-                    OutputDeviceSheet(
-                        devices = availableDevices,
-                        activeDevice = activeDevice,
-                        dacState = dacState,
-                        isDiscovering = isDiscovering,
-                        wiimVolume = wiimVolume,
-                        onWiimVolumeChanged = { appViewModel.setWiimVolume(it) },
-                        usbDacVolume = usbDacVolume,
-                        onUsbDacVolumeChanged = { appViewModel.setUsbDacVolume(it) },
-                        onDeviceSelected = { appViewModel.selectOutputDevice(it) }
+                    UnknownDriveOffsetDialog(
+                        driveInfo = pendingOffsetDrive,
+                        onSaveManualOffset = { offset ->
+                            appViewModel.saveManualDriveOffset(
+                                pendingOffsetDrive.vendor,
+                                pendingOffsetDrive.model,
+                                offset
+                            )
+                        },
+                        onStartCalibration = {
+                            appViewModel.dismissUnknownOffsetDialog()
+                            navController.navigate(AppRoutes.Calibration)
+                        },
+                        onDismiss = {
+                            appViewModel.dismissUnknownOffsetDialog()
+                        }
                     )
+                }
+
+                if (showOutputSheet) {
+                    ModalBottomSheet(
+                        onDismissRequest = { appViewModel.closeOutputDeviceSheet() },
+                        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                        containerColor = androidx.compose.ui.graphics.Color(0xFF121212),
+                        dragHandle = null
+                    ) {
+                        val isDiscovering by appViewModel.isDiscovering.collectAsState()
+                        val wiimVolume by appViewModel.wiimVolume.collectAsState()
+                        val usbDacVolume by appViewModel.usbDacVolume.collectAsState()
+                        OutputDeviceSheet(
+                            devices = availableDevices,
+                            activeDevice = activeDevice,
+                            dacState = dacState,
+                            isDiscovering = isDiscovering,
+                            wiimVolume = wiimVolume,
+                            onWiimVolumeChanged = { appViewModel.setWiimVolume(it) },
+                            usbDacVolume = usbDacVolume,
+                            onUsbDacVolumeChanged = { appViewModel.setUsbDacVolume(it) },
+                            onDeviceSelected = { appViewModel.selectOutputDevice(it) }
+                        )
+                    }
                 }
             }
         }
