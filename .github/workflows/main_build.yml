@@ -33,7 +33,9 @@ jobs:
             touch /tmp/wrapper-gen/settings.gradle
             /tmp/gradle-8.8/bin/gradle -p /tmp/wrapper-gen wrapper --gradle-version 8.8
             mkdir -p gradle/wrapper
+            cp /tmp/wrapper-gen/gradlew gradlew
             cp /tmp/wrapper-gen/gradle/wrapper/gradle-wrapper.jar gradle/wrapper/gradle-wrapper.jar
+            chmod +x gradlew
             rm -rf /tmp/gradle-8.8 /tmp/gradle-8.8-bin.zip /tmp/wrapper-gen
             ./gradlew --version
           fi
