@@ -11,12 +11,13 @@ class ScsiInquiryCommand(
     private val inEndpoint: UsbEndpoint
 ) {
     fun execute(): DriveInfo? {
+        val tag = transport.nextTag()
         // CBW: 31 bytes
         val cbw = ByteArray(31)
         val buffer = ByteBuffer.wrap(cbw)
         buffer.order(java.nio.ByteOrder.LITTLE_ENDIAN)
         buffer.putInt(CBW_SIGNATURE) // dCBWSignature
-        buffer.putInt(1)          // dCBWTag
+        buffer.putInt(tag)           // dCBWTag
         buffer.putInt(36)         // dCBWDataTransferLength (INQUIRY needs 36 bytes)
         buffer.put(0x80.toByte()) // bmCBWFlags: 0x80 for IN
         buffer.put(0)             // bCBWLUN

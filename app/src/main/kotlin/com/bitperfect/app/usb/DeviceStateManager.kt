@@ -32,6 +32,18 @@ object DeviceStateManager {
         usbDriveDetector?.scanForDevices()
     }
 
+    fun rescanIfNeeded() {
+        usbDriveDetector?.rescanIfNeeded()
+    }
+
+    fun onDeviceAttached(device: android.hardware.usb.UsbDevice?) {
+        if (device != null) {
+            usbDriveDetector?.onDeviceAttached(device)
+        } else {
+            usbDriveDetector?.rescanIfNeeded()
+        }
+    }
+
     fun reportError(message: String) {
         usbDriveDetector?.reportError(message)
     }

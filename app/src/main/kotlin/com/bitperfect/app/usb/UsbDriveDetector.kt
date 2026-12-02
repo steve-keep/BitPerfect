@@ -15,16 +15,21 @@ import com.bitperfect.core.utils.AppLogger
 import com.bitperfect.core.UsbDebugLogger
 import android.util.Log
 import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.nio.ByteBuffer
 
 class UsbDriveDetector(
@@ -42,52 +47,77 @@ class UsbDriveDetector(
     var inEndpoint: UsbEndpoint? = null
     var outEndpoint: UsbEndpoint? = null
 
+    @Volatile
+    private var targetDeviceName: String? = null
+    @Volatile
     private var targetVendorId: Int? = null
+    @Volatile
     private var targetProductId: Int? = null
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val connectionLock = Mutex()
+    @Volatile
+    private var interrogateJob: Job? = null
+    @Volatile
     private var pollingJob: Job? = null
+    @Volatile
+    private var reconnectJob: Job? = null
+
+    @Volatile
+    private var pendingPermissionDeviceName: String? = null
+    @Volatile
+    private var pendingPermissionTimestampMs: Long = 0L
+    private val knownNonOpticalDevices = java.util.Collections.synchronizedSet(mutableSetOf<String>())
 
     private val ACTION_USB_PERMISSION = "com.bitperfect.app.USB_PERMISSION"
+
+    private fun extractUsbDevice(intent: Intent): UsbDevice? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+        }
+    }
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 ACTION_USB_PERMISSION -> {
-                    val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
+                    val device = extractUsbDevice(intent)
+                    if (device != null && pendingPermissionDeviceName == device.deviceName) {
+                        pendingPermissionDeviceName = null
                     }
                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
-                        device?.let { scope.launch { interrogateDevice(it) } }
+                        device?.let { startInterrogation(it) }
                     } else {
                         AppLogger.d(TAG, "permission denied for device $device")
+                        pendingPermissionDeviceName = null
                         _driveStatus.value = DriveStatus.PermissionDenied
                     }
                 }
                 UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
-                    val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                    }
-                    device?.let { checkAndRequestPermission(it) }
+                    val device = extractUsbDevice(intent)
+                    device?.let { onDeviceAttached(it) }
                 }
                 UsbManager.ACTION_USB_DEVICE_DETACHED -> {
-                    val device: UsbDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE, UsbDevice::class.java)
-                    } else {
-                        @Suppress("DEPRECATION")
-                        intent.getParcelableExtra(UsbManager.EXTRA_DEVICE)
-                    }
+                    val device = extractUsbDevice(intent)
                     if (device != null) {
-                        // For simplicity, just clearing if any device detached.
-                        _driveStatus.value = DriveStatus.NoDrive
-                        pollingJob?.cancel()
-                        cleanupConnection()
+                        knownNonOpticalDevices.remove(device.deviceName)
+                        if (pendingPermissionDeviceName == device.deviceName) {
+                            pendingPermissionDeviceName = null
+                        }
+                        if (targetDeviceName == null || device.deviceName == targetDeviceName) {
+                            targetDeviceName = null
+                            interrogateJob?.cancel()
+                            interrogateJob = null
+                            pollingJob?.cancel()
+                            pollingJob = null
+                            reconnectJob?.cancel()
+                            reconnectJob = null
+                            cleanupConnection()
+                            _driveStatus.value = DriveStatus.NoDrive
+                        }
                     }
                 }
             }
@@ -115,12 +145,76 @@ class UsbDriveDetector(
         _driveStatus.value = DriveStatus.Error(message, currentInfo)
     }
 
+    fun onDeviceAttached(device: UsbDevice) {
+        if (!isMassStorageDevice(device)) return
+        knownNonOpticalDevices.remove(device.deviceName)
+        checkAndRequestPermission(device, force = false)
+    }
+
+    fun rescanIfNeeded() {
+        val currentStatus = _driveStatus.value
+        val attachedMassStorage = usbManager.deviceList.values.filter { isMassStorageDevice(it) }
+
+        val activeDeviceName = targetDeviceName
+        if (activeDeviceName != null &&
+            currentStatus !is DriveStatus.NoDrive &&
+            currentStatus !is DriveStatus.NotOptical &&
+            currentStatus !is DriveStatus.Error &&
+            currentStatus !is DriveStatus.PermissionDenied
+        ) {
+            val stillAttached = attachedMassStorage.any { it.deviceName == activeDeviceName }
+            if (!stillAttached && interrogateJob?.isActive != true && reconnectJob?.isActive != true) {
+                UsbDebugLogger.log("rescanIfNeeded: target device $activeDeviceName disappeared, resetting")
+                scanForDevices()
+                return
+            }
+        }
+
+        val isConnectingStale = currentStatus is DriveStatus.Connecting &&
+            interrogateJob?.isActive != true &&
+            reconnectJob?.isActive != true &&
+            (pendingPermissionDeviceName == null ||
+                (System.currentTimeMillis() - pendingPermissionTimestampMs) >= PERMISSION_COOLDOWN_MS)
+
+        if (currentStatus is DriveStatus.NoDrive ||
+            currentStatus is DriveStatus.Error ||
+            currentStatus is DriveStatus.PermissionDenied ||
+            isConnectingStale
+        ) {
+            if (interrogateJob?.isActive == true || reconnectJob?.isActive == true) return
+            val candidate = attachedMassStorage.firstOrNull { it.deviceName !in knownNonOpticalDevices }
+            if (candidate != null) {
+                if (currentStatus is DriveStatus.PermissionDenied && !usbManager.hasPermission(candidate)) {
+                    return
+                }
+                UsbDebugLogger.log("rescanIfNeeded: found candidate ${candidate.deviceName} while in $currentStatus")
+                checkAndRequestPermission(candidate, force = false)
+            } else if ((currentStatus is DriveStatus.Error ||
+                    currentStatus is DriveStatus.PermissionDenied ||
+                    isConnectingStale) && attachedMassStorage.isEmpty()
+            ) {
+                _driveStatus.value = DriveStatus.NoDrive
+            }
+        }
+    }
+
     fun scanForDevices() {
+        interrogateJob?.cancel()
+        interrogateJob = null
+        pollingJob?.cancel()
+        pollingJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+        targetDeviceName = null
+        pendingPermissionDeviceName = null
+        knownNonOpticalDevices.clear()
+        cleanupConnection()
         _driveStatus.value = DriveStatus.NoDrive
+
         val deviceList = usbManager.deviceList
         for (device in deviceList.values) {
             if (isMassStorageDevice(device)) {
-                checkAndRequestPermission(device)
+                checkAndRequestPermission(device, force = true)
                 return
             }
         }
@@ -128,7 +222,9 @@ class UsbDriveDetector(
 
     fun destroy() {
         context.unregisterReceiver(usbReceiver)
+        interrogateJob?.cancel()
         pollingJob?.cancel()
+        reconnectJob?.cancel()
         cleanupConnection()
     }
 
@@ -159,12 +255,36 @@ class UsbDriveDetector(
         return false
     }
 
-    private fun checkAndRequestPermission(device: UsbDevice) {
+    private fun isAlreadyTrackingDevice(deviceName: String): Boolean {
+        if (targetDeviceName != deviceName) return false
+        val status = _driveStatus.value
+        if (status is DriveStatus.Error || status is DriveStatus.NoDrive || status is DriveStatus.PermissionDenied) {
+            return interrogateJob?.isActive == true
+        }
+        return interrogateJob?.isActive == true || (pollingJob?.isActive == true && usbConnection != null)
+    }
+
+    private fun checkAndRequestPermission(device: UsbDevice, force: Boolean = false) {
         if (!isMassStorageDevice(device)) return
+        if (!force && isAlreadyTrackingDevice(device.deviceName)) {
+            UsbDebugLogger.log("Ignoring duplicate attach for active device ${device.deviceName}")
+            return
+        }
 
         if (usbManager.hasPermission(device)) {
-            scope.launch { interrogateDevice(device) }
+            pendingPermissionDeviceName = null
+            startInterrogation(device, force = force)
         } else {
+            val now = System.currentTimeMillis()
+            if (!force &&
+                pendingPermissionDeviceName == device.deviceName &&
+                (now - pendingPermissionTimestampMs) < PERMISSION_COOLDOWN_MS
+            ) {
+                UsbDebugLogger.log("Permission request already pending for ${device.deviceName}")
+                return
+            }
+            pendingPermissionDeviceName = device.deviceName
+            pendingPermissionTimestampMs = now
             _driveStatus.value = DriveStatus.Connecting()
             val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
@@ -172,11 +292,35 @@ class UsbDriveDetector(
                 PendingIntent.FLAG_UPDATE_CURRENT
             }
             val permissionIntent = PendingIntent.getBroadcast(
-            context, 0, Intent(ACTION_USB_PERMISSION).apply {
-                `package` = context.packageName
-            }, flags
+                context, 0, Intent(ACTION_USB_PERMISSION).apply {
+                    `package` = context.packageName
+                }, flags
             )
             usbManager.requestPermission(device, permissionIntent)
+        }
+    }
+
+    @Synchronized
+    private fun startInterrogation(device: UsbDevice, force: Boolean = false) {
+        if (!force && isAlreadyTrackingDevice(device.deviceName)) {
+            UsbDebugLogger.log("Ignoring duplicate startInterrogation for ${device.deviceName}")
+            return
+        }
+        targetDeviceName = device.deviceName
+        targetVendorId = device.vendorId
+        targetProductId = device.productId
+
+        val previousInterrogate = interrogateJob
+        pollingJob?.cancel()
+        pollingJob = null
+        reconnectJob?.cancel()
+        reconnectJob = null
+
+        interrogateJob = scope.launch {
+            previousInterrogate?.cancelAndJoin()
+            connectionLock.withLock {
+                interrogateDevice(device)
+            }
         }
     }
 
@@ -215,42 +359,46 @@ class UsbDriveDetector(
             return
         }
 
+        targetDeviceName = device.deviceName
         targetVendorId = device.vendorId
         targetProductId = device.productId
 
-        val connection = usbManager.openDevice(device)
-        if (connection == null) {
-            AppLogger.e(TAG, "Could not open connection")
-            _driveStatus.value = DriveStatus.Error("Could not open device")
-            return
+        var connection: android.hardware.usb.UsbDeviceConnection? = null
+        var claimed = false
+        for (attempt in 1..3) {
+            if (!currentCoroutineContext().isActive) return
+            val opened = usbManager.openDevice(device)
+            if (opened != null) {
+                val claimOk = try {
+                    opened.claimInterface(massStorageInterface, true)
+                } catch (e: Exception) {
+                    AppLogger.e(TAG, "Exception claiming interface on attempt $attempt", e)
+                    UsbDebugLogger.log("claimInterface FAILED for ${device.vendorId}:${device.productId} - ${e.message}")
+                    false
+                }
+                if (claimOk) {
+                    connection = opened
+                    claimed = true
+                    break
+                } else {
+                    try {
+                        opened.close()
+                    } catch (_: Exception) {}
+                }
+            }
+            if (attempt < 3) {
+                AppLogger.w(TAG, "openDevice/claimInterface failed on attempt $attempt, retrying...")
+                delay(300)
+            }
         }
 
-        try {
-        if (!connection.claimInterface(massStorageInterface, true)) {
-            AppLogger.e(TAG, "Could not claim interface")
-            UsbDebugLogger.log("claimInterface FAILED for ${device.vendorId}:${device.productId}")
+        if (connection == null || !claimed) {
+            AppLogger.e(TAG, "Could not open/claim USB device")
+            UsbDebugLogger.log("open/claim FAILED for ${device.vendorId}:${device.productId}")
             _driveStatus.value = DriveStatus.Error("Could not open device")
-            connection.close()
             return
         }
         UsbDebugLogger.log("claimInterface succeeded for ${device.vendorId}:${device.productId}")
-        } catch (e: Exception) {
-            AppLogger.e(TAG, "Exception claiming interface", e)
-            UsbDebugLogger.log("claimInterface FAILED for ${device.vendorId}:${device.productId} - ${e.message}")
-            _driveStatus.value = DriveStatus.Error("Could not open device")
-            connection.close()
-            return
-        }
-
-        // Prevent USB selective suspend when screen goes off.
-        // setConfiguration() is available from API 21 (minSdk is 28 so no version guard needed).
-        // Non-fatal if the OEM rejects it — rip continues but may be less resilient.
-        try {
-            connection.setConfiguration(device.getConfiguration(0))
-            AppLogger.d(TAG, "USB configuration set to prevent selective suspend")
-        } catch (e: Exception) {
-            AppLogger.w(TAG, "Could not set USB configuration (selective suspend prevention): ${e.message}")
-        }
 
         // Keep local references that will be assigned to class properties
         val transportLocal = transportFactory?.invoke(connection) ?: DefaultUsbTransport(connection)
@@ -266,10 +414,18 @@ class UsbDriveDetector(
 
             var baseInfo: DriveInfo? = null
             for (attempt in 1..5) {
+                if (!currentCoroutineContext().isActive) {
+                    cleanupConnection()
+                    return
+                }
                 baseInfo = inquiryCommand.execute()
                 if (baseInfo != null) break
                 if (attempt < 5) {
-                    AppLogger.w(TAG, "INQUIRY command failed on attempt $attempt, retrying...")
+                    AppLogger.w(TAG, "INQUIRY command failed on attempt $attempt, resetting BOT and retrying...")
+                    try {
+                        // USB Mass Storage Bulk-Only Mass Storage Reset (bRequest=0xFF)
+                        connection.controlTransfer(0x21, 0xFF, 0, massStorageInterface.id, null, 0, 1000)
+                    } catch (_: Exception) {}
                     delay(500)
                 }
             }
@@ -282,8 +438,16 @@ class UsbDriveDetector(
             }
 
             if (!baseInfo.isOptical) {
-                _driveStatus.value = DriveStatus.NotOptical
+                knownNonOpticalDevices.add(device.deviceName)
                 cleanupConnection()
+                val nextCandidate = usbManager.deviceList.values.firstOrNull {
+                    isMassStorageDevice(it) && it.deviceName != device.deviceName && it.deviceName !in knownNonOpticalDevices
+                }
+                if (nextCandidate != null) {
+                    checkAndRequestPermission(nextCandidate, force = true)
+                } else {
+                    _driveStatus.value = DriveStatus.NotOptical
+                }
                 return
             }
 
@@ -294,10 +458,9 @@ class UsbDriveDetector(
             )
 
             // Single TUR during interrogation — just establish initial state.
-            // The polling loop handles spin-up → DiscReady from here.
-            val cbwTag = 1
-            val turResult = executeSingleTestUnitReady(transportLocal, outEndpoint, inEndpoint, cbwTag)
-            when (turResult) {
+            // The polling loop handles spin-up -> DiscReady from here.
+            val cbwTag = transportLocal.nextTag()
+            when (executeSingleTestUnitReady(transportLocal, outEndpoint, inEndpoint, cbwTag)) {
                 TurResult.READY -> {
                     val tocResult = readTocWithRetry(transportLocal, outEndpoint, inEndpoint)
                     if (tocResult != null) {
@@ -312,7 +475,7 @@ class UsbDriveDetector(
                 TurResult.TRAY_OPEN -> {
                     _driveStatus.value = DriveStatus.Open(info)
                 }
-                TurResult.NOT_READY -> {
+                TurResult.NOT_READY, TurResult.TRANSFER_ERROR -> {
                     _driveStatus.value = DriveStatus.Empty(info)
                 }
                 TurResult.CONNECTION_DEAD -> {
@@ -326,6 +489,9 @@ class UsbDriveDetector(
             // Start polling loop which takes ownership of cleaning up the connection
             startPollingLoop(info)
 
+        } catch (e: CancellationException) {
+            cleanupConnection()
+            throw e
         } catch (e: Exception) {
             AppLogger.e(TAG, "Error interrogating device", e)
             val currentInfo = _driveStatus.value.info
@@ -335,7 +501,7 @@ class UsbDriveDetector(
     }
 
     enum class TurResult {
-        READY, SPINNING_UP, NOT_READY, TRAY_OPEN, CONNECTION_DEAD
+        READY, SPINNING_UP, NOT_READY, TRAY_OPEN, TRANSFER_ERROR, CONNECTION_DEAD
     }
 
     enum class SenseResult {
@@ -360,11 +526,16 @@ class UsbDriveDetector(
         _driveStatus.value = DriveStatus.Ejecting(info)
     }
 
+    private fun isTargetDeviceStillAttached(): Boolean {
+        val activeName = targetDeviceName ?: return true
+        return usbManager.deviceList.values.any { it.deviceName == activeName }
+    }
+
     private fun startPollingLoop(info: DriveInfo) {
         pollingJob?.cancel()
         pollingJob = scope.launch {
             try {
-                var cbwTag = 100 // Start from a reasonably high tag to avoid overlap with interrogate
+                var consecutiveTransferFailures = 0
                 while (isActive) {
                     val pollInterval = when (_driveStatus.value) {
                         is DriveStatus.SpinningUp    -> 500L
@@ -381,74 +552,86 @@ class UsbDriveDetector(
                         break
                     }
 
+                    val cbwTag = currentTransport.nextTag()
                     val turResult = executeSingleTestUnitReady(currentTransport, currentOutEndpoint, currentInEndpoint, cbwTag)
-                    cbwTag += 2
+
+                    if (turResult == TurResult.TRANSFER_ERROR) {
+                        consecutiveTransferFailures++
+                        if (consecutiveTransferFailures < 2 && isTargetDeviceStillAttached()) {
+                            AppLogger.w(TAG, "TUR transient transfer failure ($consecutiveTransferFailures)")
+                            continue
+                        }
+                    } else {
+                        consecutiveTransferFailures = 0
+                    }
+
+                    val effectiveResult = if (turResult == TurResult.TRANSFER_ERROR) {
+                        TurResult.CONNECTION_DEAD
+                    } else {
+                        turResult
+                    }
 
                     val currentStatus = _driveStatus.value
-                    when (turResult) {
+                    when (effectiveResult) {
                         TurResult.READY -> {
                             if (currentStatus !is DriveStatus.DiscReady) {
                                 val tocResult = readTocWithRetry(currentTransport, currentOutEndpoint, currentInEndpoint)
                                 if (tocResult != null) {
-                                    val newStatus_380 = DriveStatus.DiscReady(info, tocResult.first, tocResult.second)
-                                    UsbDebugLogger.log("State transition: \${_driveStatus.value} -> \${newStatus_380}")
-                                    _driveStatus.value = newStatus_380
+                                    val newStatus = DriveStatus.DiscReady(info, tocResult.first, tocResult.second)
+                                    UsbDebugLogger.log("State transition: ${_driveStatus.value} -> $newStatus")
+                                    _driveStatus.value = newStatus
                                 } else {
-                                    val newStatus_382 = DriveStatus.Error("Failed to read disc layout", info)
-                                    UsbDebugLogger.log("State transition: \${_driveStatus.value} -> \${newStatus_382}")
-                                    _driveStatus.value = newStatus_382
+                                    val newStatus = DriveStatus.Error("Failed to read disc layout", info)
+                                    UsbDebugLogger.log("State transition: ${_driveStatus.value} -> $newStatus")
+                                    _driveStatus.value = newStatus
                                 }
                             }
                         }
                         TurResult.SPINNING_UP -> {
                             if (currentStatus !is DriveStatus.SpinningUp) {
-                                val newStatus_388 = DriveStatus.SpinningUp(info)
-                                UsbDebugLogger.log("State transition: \${_driveStatus.value} -> \${newStatus_388}")
-                                _driveStatus.value = newStatus_388
+                                val newStatus = DriveStatus.SpinningUp(info)
+                                UsbDebugLogger.log("State transition: ${_driveStatus.value} -> $newStatus")
+                                _driveStatus.value = newStatus
                             }
                         }
                         TurResult.TRAY_OPEN -> {
                             if (currentStatus !is DriveStatus.Open) {
-                                val newStatus_393 = DriveStatus.Open(info)
-                                UsbDebugLogger.log("State transition: \${_driveStatus.value} -> \${newStatus_393}")
-                                _driveStatus.value = newStatus_393
+                                val newStatus = DriveStatus.Open(info)
+                                UsbDebugLogger.log("State transition: ${_driveStatus.value} -> $newStatus")
+                                _driveStatus.value = newStatus
                             }
                         }
                         TurResult.NOT_READY -> {
                             when (currentStatus) {
                                 is DriveStatus.SpinningUp, is DriveStatus.DetectingDisc -> {
-                                    // Drive has finished mechanical spin-up but is not yet ready to read.
-                                    // Hold in DetectingDisc and keep fast-polling at 250 ms rather than
-                                    // dropping to Empty.
                                     if (currentStatus !is DriveStatus.DetectingDisc) {
-                                        val newStatus_403 = DriveStatus.DetectingDisc(info)
-                                        UsbDebugLogger.log("State transition: \${_driveStatus.value} -> \${newStatus_403}")
-                                        _driveStatus.value = newStatus_403
+                                        val newStatus = DriveStatus.DetectingDisc(info)
+                                        UsbDebugLogger.log("State transition: ${_driveStatus.value} -> $newStatus")
+                                        _driveStatus.value = newStatus
                                     }
                                 }
                                 else -> {
                                     if (currentStatus !is DriveStatus.Empty) {
-                                        val newStatus_408 = DriveStatus.Empty(info)
-                                        UsbDebugLogger.log("State transition: \${_driveStatus.value} -> \${newStatus_408}")
-                                        _driveStatus.value = newStatus_408
+                                        val newStatus = DriveStatus.Empty(info)
+                                        UsbDebugLogger.log("State transition: ${_driveStatus.value} -> $newStatus")
+                                        _driveStatus.value = newStatus
                                     }
                                 }
                             }
                         }
-                        TurResult.CONNECTION_DEAD -> {
+                        TurResult.CONNECTION_DEAD, TurResult.TRANSFER_ERROR -> {
                             AppLogger.w(TAG, "USB connection dead, attempting silent reconnect")
                             cleanupConnection()
-                            val newStatus_416 = DriveStatus.Connecting()
-                            UsbDebugLogger.log("State transition: \${_driveStatus.value} -> \${newStatus_416}")
-                            _driveStatus.value = newStatus_416
-                            scope.launch {
-                                delay(500)
-                                reconnectWithoutPermissionRequest()
-                            }
+                            val newStatus = DriveStatus.Connecting()
+                            UsbDebugLogger.log("State transition: ${_driveStatus.value} -> $newStatus")
+                            _driveStatus.value = newStatus
+                            reconnectWithoutPermissionRequest()
                             break
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 AppLogger.e(TAG, "Error in polling loop", e)
             }
@@ -456,28 +639,41 @@ class UsbDriveDetector(
     }
 
     private fun reconnectWithoutPermissionRequest() {
-        scope.launch {
+        reconnectJob?.cancel()
+        reconnectJob = scope.launch {
+            delay(500)
             repeat(5) { attempt ->
                 delay(500L * (attempt + 1)) // 500ms, 1s, 1.5s, 2s, 2.5s backoff
                 val device = usbManager.deviceList.values.firstOrNull {
                     usbManager.hasPermission(it) &&
                     isMassStorageDevice(it) &&
-                    it.vendorId == targetVendorId &&
-                    it.productId == targetProductId
+                    (it.deviceName == targetDeviceName ||
+                        (it.vendorId == targetVendorId && it.productId == targetProductId))
                 }
                 if (device != null) {
                     UsbDebugLogger.log("Reconnect attempt ${attempt + 1}: reconnected successfully")
-                    interrogateDevice(device)
+                    startInterrogation(device, force = true)
                     return@launch
                 }
                 AppLogger.w(TAG, "Reconnect attempt ${attempt + 1}: no device with permission yet")
                 UsbDebugLogger.log("Reconnect attempt ${attempt + 1}: no device with permission yet")
             }
-            // All retries failed - surface the error
-            AppLogger.e(TAG, "Could not reconnect after 5 attempts")
-            UsbDebugLogger.log("Could not reconnect after 5 attempts")
-            _driveStatus.value = DriveStatus.Error("USB reconnect failed — device lost in background")
-            scanForDevices()
+
+            val stillPresent = usbManager.deviceList.values.any {
+                isMassStorageDevice(it) &&
+                    (it.deviceName == targetDeviceName ||
+                        (it.vendorId == targetVendorId && it.productId == targetProductId))
+            }
+            if (!stillPresent) {
+                AppLogger.i(TAG, "USB drive detached during reconnect")
+                targetDeviceName = null
+                _driveStatus.value = DriveStatus.NoDrive
+            } else {
+                AppLogger.e(TAG, "Could not reconnect after 5 attempts")
+                UsbDebugLogger.log("Could not reconnect after 5 attempts")
+                _driveStatus.value = DriveStatus.Error("USB reconnect failed — device lost in background")
+                scanForDevices()
+            }
         }
     }
 
@@ -505,8 +701,8 @@ class UsbDriveDetector(
         var transferred = transport.bulkTransfer(outEndpoint, cbw, cbw.size, 15000)
         UsbDebugLogger.log("TUR tag=$tag cbwSent=$transferred")
         if (transferred < 0) {
-            AppLogger.e(TAG, "TUR: Failed to send CBW — timeout, returning NOT_READY")
-            return TurResult.NOT_READY
+            AppLogger.e(TAG, "TUR: Failed to send CBW — transfer error")
+            return if (!isTargetDeviceStillAttached()) TurResult.CONNECTION_DEAD else TurResult.TRANSFER_ERROR
         }
 
         // No Data phase for TUR
@@ -516,8 +712,8 @@ class UsbDriveDetector(
         transferred = transport.bulkTransfer(inEndpoint, csw, csw.size, 15000)
         UsbDebugLogger.log("TUR tag=$tag cswRead=$transferred")
         if (transferred < 0) {
-            AppLogger.e(TAG, "TUR: Failed to read CSW — timeout, returning NOT_READY")
-            return TurResult.NOT_READY
+            AppLogger.e(TAG, "TUR: Failed to read CSW — transfer error")
+            return if (!isTargetDeviceStillAttached()) TurResult.CONNECTION_DEAD else TurResult.TRANSFER_ERROR
         }
 
         // Validate CSW
@@ -531,7 +727,7 @@ class UsbDriveDetector(
         UsbDebugLogger.log("TUR tag=$tag cswStatus=$status")
         if (status != 0.toByte()) {
             AppLogger.d(TAG, "TUR: Drive not ready (status=$status) on tag $tag")
-            val senseResult = executeRequestSense(transport, outEndpoint, inEndpoint, tag + 1)
+            val senseResult = executeRequestSense(transport, outEndpoint, inEndpoint, transport.nextTag())
             return when (senseResult) {
                 SenseResult.SPINNING_UP -> TurResult.SPINNING_UP
                 SenseResult.TRAY_OPEN -> TurResult.TRAY_OPEN
@@ -606,6 +802,7 @@ class UsbDriveDetector(
 
     companion object {
         private const val TAG = "UsbDriveDetector"
+        private const val PERMISSION_COOLDOWN_MS = 5000L
     }
 }
 

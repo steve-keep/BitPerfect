@@ -1,6 +1,8 @@
 package com.bitperfect.app.ui
 
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.assertIsDisplayed
@@ -41,6 +43,8 @@ class SettingsScreenTest {
         }
 
         composeTestRule.onNodeWithText("Send Debug Info").assertDoesNotExist()
+        composeTestRule.onAllNodesWithText("LIBRARY MAINTENANCE").assertCountEquals(1)
+        composeTestRule.onAllNodesWithText("Rebuild artist index").assertCountEquals(1)
     }
 
     @Test

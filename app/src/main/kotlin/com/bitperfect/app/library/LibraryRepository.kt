@@ -42,63 +42,18 @@ open class LibraryRepository(private val context: Context) {
     open val onLibraryUpdated = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
     open fun getRecentlyPlayedAlbums(outputFolderUriString: String?, limit: Int = 10): List<Pair<ArtistInfo, AlbumInfo>> {
-        if (outputFolderUriString.isNullOrBlank()) {
-            return emptyList()
-        }
-
-        val parentDir = try {
-            DocumentFile.fromTreeUri(context, Uri.parse(outputFolderUriString))
-        } catch (e: Exception) {
-            null
-        }
-
-        if (parentDir == null || !parentDir.exists() || !parentDir.isDirectory) {
-            return emptyList()
-        }
-
-        val recentFile = try {
-             parentDir.findFile("recently-played.jsonl")
-        } catch (e: Exception) { null } ?: return emptyList()
-
-        // Keep track of albums using a LinkedHashMap to preserve insertion order (updating existing entries to move them to the end)
-        val recentAlbumsMap = LinkedHashMap<Long, Pair<ArtistInfo, AlbumInfo>>()
-
-        try {
-            context.contentResolver.openInputStream(recentFile.uri)?.use { inputStream ->
-                BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use { reader ->
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        if (line!!.isBlank()) continue
-                        try {
-                            val json = JSONObject(line!!)
-                            val albumId = json.getLong("albumId")
-                            val albumTitle = json.getString("albumTitle")
-                            val artistName = json.getString("artist")
-
-                            val albumArtBaseUri = Uri.parse("content://media/external/audio/albumart")
-                            val artUri = ContentUris.withAppendedId(albumArtBaseUri, albumId)
-
-                            val albumInfo = AlbumInfo(albumId, albumTitle, artUri)
-                            val artistInfo = ArtistInfo(albumId, artistName, listOf(albumInfo))
-
-                            // Remove it if it exists so we can re-add it at the end (most recent)
-                            recentAlbumsMap.remove(albumId)
-                            recentAlbumsMap[albumId] = Pair(artistInfo, albumInfo)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-
-        val validAlbumIds = getLibrary(outputFolderUriString).flatMap { it.albums }.map { it.id }.toSet()
-        return recentAlbumsMap.values.filter { validAlbumIds.contains(it.second.id) }.takeLast(limit).reversed()
+        return readAlbumLogEntries(outputFolderUriString, "recently-played.jsonl", limit)
     }
 
     open fun getLatestRippedAlbums(outputFolderUriString: String?, limit: Int = 10): List<Pair<ArtistInfo, AlbumInfo>> {
+        return readAlbumLogEntries(outputFolderUriString, "new-releases.jsonl", limit)
+    }
+
+    private fun readAlbumLogEntries(
+        outputFolderUriString: String?,
+        fileName: String,
+        limit: Int
+    ): List<Pair<ArtistInfo, AlbumInfo>> {
         if (outputFolderUriString.isNullOrBlank()) {
             return emptyList()
         }
@@ -113,44 +68,100 @@ open class LibraryRepository(private val context: Context) {
             return emptyList()
         }
 
-        val recentFile = try {
-             parentDir.findFile("new-releases.jsonl")
-        } catch (e: Exception) { null } ?: return emptyList()
+        val logFile = try {
+            parentDir.findFile(fileName)
+        } catch (e: Exception) {
+            null
+        } ?: return emptyList()
 
-        val recentAlbumsMap = LinkedHashMap<Long, Pair<ArtistInfo, AlbumInfo>>()
-
-        try {
-            context.contentResolver.openInputStream(recentFile.uri)?.use { inputStream ->
-                BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use { reader ->
-                    var line: String?
-                    while (reader.readLine().also { line = it } != null) {
-                        if (line!!.isBlank()) continue
-                        try {
-                            val json = JSONObject(line!!)
-                            val albumId = json.getLong("albumId")
-                            val albumTitle = json.getString("albumTitle")
-                            val artistName = json.getString("artist")
-
-                            val albumArtBaseUri = Uri.parse("content://media/external/audio/albumart")
-                            val artUri = ContentUris.withAppendedId(albumArtBaseUri, albumId)
-
-                            val albumInfo = AlbumInfo(albumId, albumTitle, artUri)
-                            val artistInfo = ArtistInfo(albumId, artistName, listOf(albumInfo))
-
-                            recentAlbumsMap.remove(albumId)
-                            recentAlbumsMap[albumId] = Pair(artistInfo, albumInfo)
-                        } catch (e: Exception) {
-                            e.printStackTrace()
-                        }
-                    }
-                }
-            }
+        val libraryArtists = getLibrary(outputFolderUriString)
+        return try {
+            context.contentResolver.openInputStream(logFile.uri)?.use { inputStream ->
+                parseAndResolveAlbumLog(inputStream, libraryArtists, limit)
+            } ?: emptyList()
         } catch (e: Exception) {
             e.printStackTrace()
+            emptyList()
+        }
+    }
+
+    internal fun parseAndResolveAlbumLog(
+        inputStream: java.io.InputStream,
+        libraryArtists: List<ArtistInfo>,
+        limit: Int = 10
+    ): List<Pair<ArtistInfo, AlbumInfo>> {
+        if (libraryArtists.isEmpty() || limit <= 0) {
+            return emptyList()
         }
 
-        val validAlbumIds = getLibrary(outputFolderUriString).flatMap { it.albums }.map { it.id }.toSet()
-        return recentAlbumsMap.values.filter { validAlbumIds.contains(it.second.id) }.takeLast(limit).reversed()
+        val albumById = mutableMapOf<Long, Pair<ArtistInfo, AlbumInfo>>()
+        val albumByArtistAndTitle = mutableMapOf<Pair<String, String>, Pair<ArtistInfo, AlbumInfo>>()
+        val albumsByTitle = mutableMapOf<String, MutableList<Pair<ArtistInfo, AlbumInfo>>>()
+
+        for (artistInfo in libraryArtists) {
+            val normalizedArtist = artistInfo.name.trim().lowercase()
+            for (albumInfo in artistInfo.albums) {
+                val entry = Pair(artistInfo, albumInfo)
+                albumById[albumInfo.id] = entry
+                val normalizedTitle = albumInfo.title.trim().lowercase()
+                albumByArtistAndTitle.putIfAbsent(Pair(normalizedArtist, normalizedTitle), entry)
+                albumsByTitle.getOrPut(normalizedTitle) { mutableListOf() }.add(entry)
+            }
+        }
+
+        // Preserve insertion order so re-played or newer entries move to the end
+        val resolvedAlbumsMap = LinkedHashMap<Long, Pair<ArtistInfo, AlbumInfo>>()
+
+        BufferedReader(InputStreamReader(inputStream, Charsets.UTF_8)).use { reader ->
+            var line: String?
+            while (reader.readLine().also { line = it } != null) {
+                val trimmed = line!!.trim()
+                if (trimmed.isEmpty()) continue
+                try {
+                    val json = JSONObject(trimmed)
+                    val albumId = json.optLong("albumId", -1L)
+                    val albumTitle = json.optString("albumTitle", "").trim()
+                    val artistName = json.optString("artist", "").trim()
+                    val albumArtist = json.optString("albumArtist", "").trim()
+
+                    val resolved: Pair<ArtistInfo, AlbumInfo>? = when {
+                        albumId != -1L && albumById.containsKey(albumId) -> albumById[albumId]
+                        albumTitle.isNotEmpty() -> {
+                            val normalizedTitle = albumTitle.lowercase()
+                            val byAlbumArtist = if (albumArtist.isNotEmpty()) {
+                                albumByArtistAndTitle[Pair(albumArtist.lowercase(), normalizedTitle)]
+                            } else {
+                                null
+                            }
+                            val byArtist = if (byAlbumArtist == null && artistName.isNotEmpty()) {
+                                albumByArtistAndTitle[Pair(artistName.lowercase(), normalizedTitle)]
+                            } else {
+                                null
+                            }
+                            val candidates = albumsByTitle[normalizedTitle]
+                            byAlbumArtist
+                                ?: byArtist
+                                ?: candidates?.firstOrNull { (libArtist, _) ->
+                                    (albumArtist.isNotEmpty() && libArtist.name.contains(albumArtist, ignoreCase = true)) ||
+                                        (artistName.isNotEmpty() && libArtist.name.contains(artistName, ignoreCase = true))
+                                }
+                                ?: candidates?.firstOrNull()
+                        }
+                        else -> null
+                    }
+
+                    if (resolved != null) {
+                        val resolvedAlbumId = resolved.second.id
+                        resolvedAlbumsMap.remove(resolvedAlbumId)
+                        resolvedAlbumsMap[resolvedAlbumId] = resolved
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+        }
+
+        return resolvedAlbumsMap.values.toList().takeLast(limit).reversed()
     }
 
     internal fun readFlacTags(filePath: String): Map<String, String> {

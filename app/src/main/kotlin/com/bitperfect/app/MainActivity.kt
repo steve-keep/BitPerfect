@@ -83,9 +83,14 @@ class MainActivity : ComponentActivity() {
     }
 
     private val requestPermissionLauncher = registerForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { isGranted: Boolean ->
-        if (isGranted) {
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results: Map<String, Boolean> ->
+        val mediaPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        if (results[mediaPermission] == true) {
             appViewModel.loadLibrary()
         }
     }
@@ -97,12 +102,24 @@ class MainActivity : ComponentActivity() {
             // from external activities (like the Share Sheet). If we are already
             // ripping, do not sever the connection with a rescan!
             if (!appViewModel.isRipping.value) {
-                DeviceStateManager.rescan()
+                val device: android.hardware.usb.UsbDevice? =
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE, android.hardware.usb.UsbDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE)
+                    }
+                DeviceStateManager.onDeviceAttached(device)
             }
         }
     }
 
-
+    override fun onResume() {
+        super.onResume()
+        if (!appViewModel.isRipping.value) {
+            DeviceStateManager.rescanIfNeeded()
+        }
+    }
 
     companion object {
         private var isFirstLaunch = true
@@ -115,23 +132,21 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedStateToPass)
         isFirstLaunch = false
         enableEdgeToEdge()
-
-        // Request media permissions
-        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            Manifest.permission.READ_MEDIA_AUDIO
-        } else {
-            Manifest.permission.READ_EXTERNAL_STORAGE
+        if (intent?.action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED) {
+            val device: android.hardware.usb.UsbDevice? =
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE, android.hardware.usb.UsbDevice::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE)
+                }
+            DeviceStateManager.onDeviceAttached(device)
         }
 
-        if (ContextCompat.checkSelfPermission(this, permission) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissionLauncher.launch(permission)
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
-                    != PackageManager.PERMISSION_GRANTED) {
-                requestPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
+        // Request media and notification permissions together so Android does not drop overlapping prompts
+        val permissionsToRequest = buildMissingStartupPermissions(this, Build.VERSION.SDK_INT)
+        if (permissionsToRequest.isNotEmpty()) {
+            requestPermissionLauncher.launch(permissionsToRequest.toTypedArray())
         }
 
         driveOffsetRepository = DriveOffsetRepository(this)
@@ -140,6 +155,9 @@ class MainActivity : ComponentActivity() {
         }
 
         settingsManager = SettingsManager(this)
+        if (clearStaleOutputFolderUriIfUnpermitted(this, settingsManager)) {
+            appViewModel.loadLibrary()
+        }
 
 
         setContent {
@@ -658,4 +676,38 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+}
+
+internal fun buildMissingStartupPermissions(context: Context, sdkInt: Int): List<String> {
+    val mediaPermission = if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
+        Manifest.permission.READ_MEDIA_AUDIO
+    } else {
+        Manifest.permission.READ_EXTERNAL_STORAGE
+    }
+
+    val missing = mutableListOf<String>()
+    if (ContextCompat.checkSelfPermission(context, mediaPermission) != PackageManager.PERMISSION_GRANTED) {
+        missing.add(mediaPermission)
+    }
+    if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    return missing
+}
+
+internal fun clearStaleOutputFolderUriIfUnpermitted(context: Context, settingsManager: SettingsManager): Boolean {
+    val savedUri = settingsManager.outputFolderUri
+    if (savedUri.isNullOrBlank() || !savedUri.startsWith("content://com.android.externalstorage.documents/")) {
+        return false
+    }
+    val hasSafReadGrant = context.contentResolver.persistedUriPermissions.any {
+        it.uri.toString() == savedUri && it.isReadPermission
+    }
+    if (!hasSafReadGrant) {
+        settingsManager.outputFolderUri = null
+        return true
+    }
+    return false
 }

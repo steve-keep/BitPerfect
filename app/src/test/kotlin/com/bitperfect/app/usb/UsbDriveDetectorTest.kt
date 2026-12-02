@@ -802,4 +802,388 @@ class UsbDriveDetectorTest {
         val status = detector.driveStatus.value
         assertTrue(status is DriveStatus.Ejecting)
     }
+
+    private fun createMockMassStorageDevice(deviceName: String, vendorId: Int = 0x1234, productId: Int = 0x5678): Pair<android.hardware.usb.UsbDevice, android.hardware.usb.UsbInterface> {
+        val device = mock(android.hardware.usb.UsbDevice::class.java)
+        org.mockito.Mockito.`when`(device.deviceName).thenReturn(deviceName)
+        org.mockito.Mockito.`when`(device.vendorId).thenReturn(vendorId)
+        org.mockito.Mockito.`when`(device.productId).thenReturn(productId)
+        org.mockito.Mockito.`when`(device.interfaceCount).thenReturn(1)
+
+        val usbInterface = mock(android.hardware.usb.UsbInterface::class.java)
+        org.mockito.Mockito.`when`(usbInterface.id).thenReturn(0)
+        org.mockito.Mockito.`when`(device.getInterface(0)).thenReturn(usbInterface)
+        org.mockito.Mockito.`when`(usbInterface.interfaceClass).thenReturn(8)
+        org.mockito.Mockito.`when`(usbInterface.interfaceSubclass).thenReturn(6)
+        org.mockito.Mockito.`when`(usbInterface.endpointCount).thenReturn(2)
+
+        val inEp = mock(android.hardware.usb.UsbEndpoint::class.java)
+        org.mockito.Mockito.`when`(inEp.type).thenReturn(android.hardware.usb.UsbConstants.USB_ENDPOINT_XFER_BULK)
+        org.mockito.Mockito.`when`(inEp.direction).thenReturn(android.hardware.usb.UsbConstants.USB_DIR_IN)
+        val outEp = mock(android.hardware.usb.UsbEndpoint::class.java)
+        org.mockito.Mockito.`when`(outEp.type).thenReturn(android.hardware.usb.UsbConstants.USB_ENDPOINT_XFER_BULK)
+        org.mockito.Mockito.`when`(outEp.direction).thenReturn(android.hardware.usb.UsbConstants.USB_DIR_OUT)
+
+        org.mockito.Mockito.`when`(usbInterface.getEndpoint(0)).thenReturn(inEp)
+        org.mockito.Mockito.`when`(usbInterface.getEndpoint(1)).thenReturn(outEp)
+        return device to usbInterface
+    }
+
+    @Test
+    fun `scsiInquiryCommand uses transport nextTag in CBW`() {
+        val inquiryData = ByteArray(36)
+        inquiryData[0] = 0x05
+        var capturedTag: Int? = null
+        val customTransport = object : UsbTransport {
+            var step = 0
+            override fun nextTag(): Int = 42
+            override fun bulkTransfer(endpoint: android.hardware.usb.UsbEndpoint, buffer: ByteArray, length: Int, timeout: Int): Int {
+                return when (step++) {
+                    0 -> {
+                        val b = java.nio.ByteBuffer.wrap(buffer).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                        capturedTag = b.getInt(4)
+                        31
+                    }
+                    1 -> {
+                        System.arraycopy(inquiryData, 0, buffer, 0, inquiryData.size.coerceAtMost(length))
+                        36
+                    }
+                    else -> {
+                        val csw = ByteArray(13)
+                        java.nio.ByteBuffer.wrap(csw).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0x53425355)
+                        System.arraycopy(csw, 0, buffer, 0, 13)
+                        13
+                    }
+                }
+            }
+            override fun bulkTransfer(endpoint: android.hardware.usb.UsbEndpoint, buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int =
+                bulkTransfer(endpoint, buffer, length, timeout)
+            override fun bulkTransferFully(endpoint: android.hardware.usb.UsbEndpoint, buffer: ByteArray, maxLength: Int, timeout: Int): Int =
+                bulkTransfer(endpoint, buffer, maxLength, timeout)
+        }
+
+        val info = ScsiInquiryCommand(customTransport, mock(UsbEndpoint::class.java), mock(UsbEndpoint::class.java)).execute()
+        assertNotNull(info)
+        assertEquals(42, capturedTag)
+    }
+
+    @Test
+    fun `duplicate onDeviceAttached does not disrupt active DiscReady device`() {
+        val inquiryData = ByteArray(36).apply { this[0] = 0x05 }
+        val fakeTransport = FakeUsbTransport(
+            inquiryResponse = inquiryData,
+            turCswStatus = 0,
+            tocResponse = createSyntheticTocResponse()
+        )
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val detector = UsbDriveDetector(context) { _ -> fakeTransport }
+
+        val (device, usbInterface) = createMockMassStorageDevice("/dev/bus/usb/001/001")
+        val connection = mock(android.hardware.usb.UsbDeviceConnection::class.java)
+        org.mockito.Mockito.`when`(connection.claimInterface(usbInterface, true)).thenReturn(true)
+
+        val deviceMap = hashMapOf("/dev/bus/usb/001/001" to device)
+        val mockUsbManager = mock(android.hardware.usb.UsbManager::class.java)
+        org.mockito.Mockito.`when`(mockUsbManager.deviceList).thenReturn(deviceMap)
+        org.mockito.Mockito.`when`(mockUsbManager.hasPermission(device)).thenReturn(true)
+        org.mockito.Mockito.`when`(mockUsbManager.openDevice(device)).thenReturn(connection)
+
+        val managerField = UsbDriveDetector::class.java.getDeclaredField("usbManager")
+        managerField.isAccessible = true
+        managerField.set(detector, mockUsbManager)
+
+        detector.onDeviceAttached(device)
+
+        var attempts = 0
+        while (detector.driveStatus.value !is DriveStatus.DiscReady && attempts < 100) {
+            Thread.sleep(50)
+            attempts++
+        }
+        assertTrue("Expected DiscReady", detector.driveStatus.value is DriveStatus.DiscReady)
+
+        // Fire duplicate attach while polling is active
+        detector.onDeviceAttached(device)
+        Thread.sleep(200)
+
+        // Should still be DiscReady and openDevice called only once
+        assertTrue("Expected state to remain DiscReady", detector.driveStatus.value is DriveStatus.DiscReady)
+        org.mockito.Mockito.verify(mockUsbManager, org.mockito.Mockito.times(1)).openDevice(device)
+        detector.destroy()
+    }
+
+    @Test
+    fun `detaching unrelated USB device preserves active drive state`() {
+        val inquiryData = ByteArray(36).apply { this[0] = 0x05 }
+        val fakeTransport = FakeUsbTransport(
+            inquiryResponse = inquiryData,
+            turCswStatus = 0,
+            tocResponse = createSyntheticTocResponse()
+        )
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val detector = UsbDriveDetector(context) { _ -> fakeTransport }
+
+        val (cdDevice, usbInterface) = createMockMassStorageDevice("/dev/bus/usb/001/001")
+        val otherDevice = mock(android.hardware.usb.UsbDevice::class.java)
+        org.mockito.Mockito.`when`(otherDevice.deviceName).thenReturn("/dev/bus/usb/001/099")
+
+        val connection = mock(android.hardware.usb.UsbDeviceConnection::class.java)
+        org.mockito.Mockito.`when`(connection.claimInterface(usbInterface, true)).thenReturn(true)
+
+        val deviceMap = hashMapOf("/dev/bus/usb/001/001" to cdDevice)
+        val mockUsbManager = mock(android.hardware.usb.UsbManager::class.java)
+        org.mockito.Mockito.`when`(mockUsbManager.deviceList).thenReturn(deviceMap)
+        org.mockito.Mockito.`when`(mockUsbManager.hasPermission(cdDevice)).thenReturn(true)
+        org.mockito.Mockito.`when`(mockUsbManager.openDevice(cdDevice)).thenReturn(connection)
+
+        val managerField = UsbDriveDetector::class.java.getDeclaredField("usbManager")
+        managerField.isAccessible = true
+        managerField.set(detector, mockUsbManager)
+
+        detector.onDeviceAttached(cdDevice)
+
+        var attempts = 0
+        while (detector.driveStatus.value !is DriveStatus.DiscReady && attempts < 100) {
+            Thread.sleep(50)
+            attempts++
+        }
+        assertTrue(detector.driveStatus.value is DriveStatus.DiscReady)
+
+        val receiverField = UsbDriveDetector::class.java.getDeclaredField("usbReceiver")
+        receiverField.isAccessible = true
+        val receiver = receiverField.get(detector) as android.content.BroadcastReceiver
+
+        // Detach unrelated device -> active CD drive remains DiscReady
+        val detachOther = android.content.Intent(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED).apply {
+            putExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE, otherDevice)
+        }
+        receiver.onReceive(context, detachOther)
+        assertTrue("Unrelated detach must not clear DiscReady", detector.driveStatus.value is DriveStatus.DiscReady)
+
+        // Detach actual CD device -> becomes NoDrive
+        val detachCd = android.content.Intent(android.hardware.usb.UsbManager.ACTION_USB_DEVICE_DETACHED).apply {
+            putExtra(android.hardware.usb.UsbManager.EXTRA_DEVICE, cdDevice)
+        }
+        receiver.onReceive(context, detachCd)
+        assertEquals(DriveStatus.NoDrive, detector.driveStatus.value)
+        detector.destroy()
+    }
+
+    @Test
+    fun `rescanIfNeeded connects missed device from NoDrive and resets disappeared target`() {
+        val inquiryData = ByteArray(36).apply { this[0] = 0x05 }
+        val fakeTransport = FakeUsbTransport(
+            inquiryResponse = inquiryData,
+            turCswStatus = 0,
+            tocResponse = createSyntheticTocResponse()
+        )
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val detector = UsbDriveDetector(context) { _ -> fakeTransport }
+
+        val (cdDevice, usbInterface) = createMockMassStorageDevice("/dev/bus/usb/001/005")
+        val connection = mock(android.hardware.usb.UsbDeviceConnection::class.java)
+        org.mockito.Mockito.`when`(connection.claimInterface(usbInterface, true)).thenReturn(true)
+
+        val deviceMap = hashMapOf(cdDevice.deviceName to cdDevice)
+        val mockUsbManager = mock(android.hardware.usb.UsbManager::class.java)
+        org.mockito.Mockito.`when`(mockUsbManager.deviceList).thenAnswer { deviceMap }
+        org.mockito.Mockito.`when`(mockUsbManager.hasPermission(cdDevice)).thenReturn(true)
+        org.mockito.Mockito.`when`(mockUsbManager.openDevice(cdDevice)).thenReturn(connection)
+
+        val managerField = UsbDriveDetector::class.java.getDeclaredField("usbManager")
+        managerField.isAccessible = true
+        managerField.set(detector, mockUsbManager)
+
+        assertEquals(DriveStatus.NoDrive, detector.driveStatus.value)
+
+        // Simulate app resuming after missing attach broadcast in background
+        detector.rescanIfNeeded()
+
+        var attempts = 0
+        while (detector.driveStatus.value !is DriveStatus.DiscReady && attempts < 100) {
+            Thread.sleep(50)
+            attempts++
+        }
+        assertTrue("Expected rescanIfNeeded to discover attached drive", detector.driveStatus.value is DriveStatus.DiscReady)
+
+        // Now simulate drive disappearing while app was away (missed detach broadcast)
+        deviceMap.clear()
+        detector.rescanIfNeeded()
+        assertEquals(DriveStatus.NoDrive, detector.driveStatus.value)
+        detector.destroy()
+    }
+
+    @Test
+    fun `rescanIfNeeded does not re-prompt when PermissionDenied without permission`() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val detector = UsbDriveDetector(context)
+
+        val (cdDevice, _) = createMockMassStorageDevice("/dev/bus/usb/001/007")
+        val deviceMap = hashMapOf("/dev/bus/usb/001/007" to cdDevice)
+        val mockUsbManager = mock(android.hardware.usb.UsbManager::class.java)
+        org.mockito.Mockito.`when`(mockUsbManager.deviceList).thenReturn(deviceMap)
+        org.mockito.Mockito.`when`(mockUsbManager.hasPermission(cdDevice)).thenReturn(false)
+
+        val managerField = UsbDriveDetector::class.java.getDeclaredField("usbManager")
+        managerField.isAccessible = true
+        managerField.set(detector, mockUsbManager)
+
+        val statusField = UsbDriveDetector::class.java.getDeclaredField("_driveStatus")
+        statusField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (statusField.get(detector) as kotlinx.coroutines.flow.MutableStateFlow<DriveStatus>).value = DriveStatus.PermissionDenied
+
+        detector.rescanIfNeeded()
+
+        assertEquals(DriveStatus.PermissionDenied, detector.driveStatus.value)
+        org.mockito.Mockito.verify(mockUsbManager, org.mockito.Mockito.never()).requestPermission(
+            org.mockito.Mockito.any(android.hardware.usb.UsbDevice::class.java),
+            org.mockito.Mockito.any(android.app.PendingIntent::class.java)
+        )
+        detector.destroy()
+    }
+
+    @Test
+    fun `multi-device scan skips non-optical drive and detects optical drive`() {
+        val flashInquiry = ByteArray(36).apply { this[0] = 0x00 } // Direct-access block device
+        val opticalInquiry = ByteArray(36).apply { this[0] = 0x05 } // Optical CD/DVD drive
+
+        val (flashDevice, flashIf) = createMockMassStorageDevice("/dev/bus/usb/001/001", 0x1111, 0x0001)
+        val (opticalDevice, opticalIf) = createMockMassStorageDevice("/dev/bus/usb/001/002", 0x2222, 0x0002)
+
+        val flashConnection = mock(android.hardware.usb.UsbDeviceConnection::class.java)
+        org.mockito.Mockito.`when`(flashConnection.claimInterface(flashIf, true)).thenReturn(true)
+        val opticalConnection = mock(android.hardware.usb.UsbDeviceConnection::class.java)
+        org.mockito.Mockito.`when`(opticalConnection.claimInterface(opticalIf, true)).thenReturn(true)
+
+        val flashTransport = FakeUsbTransport(inquiryResponse = flashInquiry)
+        val opticalTransport = FakeUsbTransport(
+            inquiryResponse = opticalInquiry,
+            turCswStatus = 0,
+            tocResponse = createSyntheticTocResponse()
+        )
+
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val detector = UsbDriveDetector(context) { conn ->
+            if (conn === flashConnection) flashTransport else opticalTransport
+        }
+
+        val orderedMap = linkedMapOf(
+            flashDevice.deviceName to flashDevice,
+            opticalDevice.deviceName to opticalDevice
+        )
+        val mockUsbManager = mock(android.hardware.usb.UsbManager::class.java)
+        org.mockito.Mockito.`when`(mockUsbManager.deviceList).thenReturn(orderedMap)
+        org.mockito.Mockito.`when`(mockUsbManager.hasPermission(flashDevice)).thenReturn(true)
+        org.mockito.Mockito.`when`(mockUsbManager.hasPermission(opticalDevice)).thenReturn(true)
+        org.mockito.Mockito.`when`(mockUsbManager.openDevice(flashDevice)).thenReturn(flashConnection)
+        org.mockito.Mockito.`when`(mockUsbManager.openDevice(opticalDevice)).thenReturn(opticalConnection)
+
+        val managerField = UsbDriveDetector::class.java.getDeclaredField("usbManager")
+        managerField.isAccessible = true
+        managerField.set(detector, mockUsbManager)
+
+        detector.scanForDevices()
+
+        var attempts = 0
+        while (detector.driveStatus.value !is DriveStatus.DiscReady && attempts < 100) {
+            Thread.sleep(50)
+            attempts++
+        }
+        val status = detector.driveStatus.value
+        assertTrue("Expected DiscReady on optical drive after skipping flash drive, was $status", status is DriveStatus.DiscReady)
+        assertEquals(opticalDevice.deviceName, status.info?.devicePath)
+        detector.destroy()
+    }
+
+    @Test
+    fun `polling detects dead connection on bulkTransfer error when device vanishes`() {
+        val inquiryData = ByteArray(36).apply { this[0] = 0x05 }
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+
+        val (cdDevice, usbInterface) = createMockMassStorageDevice("/dev/bus/usb/001/010")
+        val connection = mock(android.hardware.usb.UsbDeviceConnection::class.java)
+        org.mockito.Mockito.`when`(connection.claimInterface(usbInterface, true)).thenReturn(true)
+
+        val deviceMap = hashMapOf(cdDevice.deviceName to cdDevice)
+        val mockUsbManager = mock(android.hardware.usb.UsbManager::class.java)
+        org.mockito.Mockito.`when`(mockUsbManager.deviceList).thenAnswer { deviceMap }
+        org.mockito.Mockito.`when`(mockUsbManager.hasPermission(cdDevice)).thenReturn(true)
+        org.mockito.Mockito.`when`(mockUsbManager.openDevice(cdDevice)).thenReturn(connection)
+
+        val transport = object : UsbTransport {
+            var state = "INQUIRY_CBW"
+            override fun nextTag(): Int = 3
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, length: Int, timeout: Int): Int {
+                return when (state) {
+                    "INQUIRY_CBW" -> { state = "INQUIRY_DATA"; 31 }
+                    "INQUIRY_DATA" -> {
+                        System.arraycopy(inquiryData, 0, buffer, 0, inquiryData.size.coerceAtMost(length))
+                        state = "INQUIRY_CSW"; 36
+                    }
+                    "INQUIRY_CSW" -> {
+                        val csw = ByteArray(13)
+                        java.nio.ByteBuffer.wrap(csw).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0x53425355)
+                        System.arraycopy(csw, 0, buffer, 0, 13)
+                        state = "TUR_INITIAL_CBW"; 13
+                    }
+                    "TUR_INITIAL_CBW" -> { state = "TUR_INITIAL_CSW"; 31 }
+                    "TUR_INITIAL_CSW" -> {
+                        val csw = ByteArray(13)
+                        java.nio.ByteBuffer.wrap(csw).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0x53425355)
+                        csw[12] = 1
+                        System.arraycopy(csw, 0, buffer, 0, 13)
+                        state = "SENSE_CBW"; 13
+                    }
+                    "SENSE_CBW" -> { state = "SENSE_DATA"; 31 }
+                    "SENSE_DATA" -> {
+                        java.util.Arrays.fill(buffer, 0, 18, 0.toByte())
+                        buffer[2] = 0x02; buffer[12] = 0x3A; buffer[13] = 0x00
+                        state = "SENSE_CSW"; 18
+                    }
+                    "SENSE_CSW" -> {
+                        val csw = ByteArray(13)
+                        java.nio.ByteBuffer.wrap(csw).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(0x53425355)
+                        System.arraycopy(csw, 0, buffer, 0, 13)
+                        state = "DEAD"; 13
+                    }
+                    else -> {
+                        // Simulate dropped USB device on subsequent poll
+                        deviceMap.clear()
+                        -1
+                    }
+                }
+            }
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int =
+                bulkTransfer(endpoint, buffer, length, timeout)
+            override fun bulkTransferFully(endpoint: UsbEndpoint, buffer: ByteArray, maxLength: Int, timeout: Int): Int =
+                bulkTransfer(endpoint, buffer, maxLength, timeout)
+        }
+
+        val detector = UsbDriveDetector(context) { _ -> transport }
+        val managerField = UsbDriveDetector::class.java.getDeclaredField("usbManager")
+        managerField.isAccessible = true
+        managerField.set(detector, mockUsbManager)
+
+        detector.onDeviceAttached(cdDevice)
+
+        // Should initially become Empty, then on poll (2000ms) hit bulkTransfer=-1 -> Connecting -> reconnect fails -> NoDrive
+        var sawConnectingAfterEmpty = false
+        var sawEmpty = false
+        var attempts = 0
+        while (attempts < 250) {
+            when (detector.driveStatus.value) {
+                is DriveStatus.Empty -> sawEmpty = true
+                is DriveStatus.Connecting -> if (sawEmpty) sawConnectingAfterEmpty = true
+                is DriveStatus.NoDrive -> if (sawConnectingAfterEmpty) break
+                else -> {}
+            }
+            Thread.sleep(50)
+            attempts++
+        }
+
+        assertTrue("Expected initial Empty state", sawEmpty)
+        assertTrue("Expected transition through Connecting after dead transfer", sawConnectingAfterEmpty)
+        assertEquals(DriveStatus.NoDrive, detector.driveStatus.value)
+        detector.destroy()
+    }
 }
