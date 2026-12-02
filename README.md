@@ -1,48 +1,43 @@
-# 💿✨ BitPerfect ✨💿
+# BitPerfect
 
-Welcome to **BitPerfect**! The ultimate, absolute, no-compromise, bit-obsessed CD ripping app for Android! 📱🎧
+Grab a USB CD drive, plug it into your phone, and rip your CDs directly to your Android device—no laptop or desktop computer required.
 
-[🌐 More Info](https://steve-keep.github.io/BitPerfect/)
+[More Info](https://steve-keep.github.io/BitPerfect/)
 
-Are you tired of wondering if that scratch on track 4 of your rare Japanese import of *Dark Side of the Moon* ruined the audio? 😱 Do you lie awake at night sweating over drive read offsets and cache flushing? 😰 Well, grab your OTG cable and your favorite USB CD drive, because we're about to get **BIT PERFECT**! 🚀🔥
+## What BitPerfect Does
 
-## 🎵 What is this witchcraft? 🧙‍♂️
+**BitPerfect** is a bit-accurate audio CD ripper and lossless music player for Android. Connect a standard USB CD/DVD drive via USB OTG, insert a disc, and extract verified, tagged **FLAC** files straight to your phone's storage.
 
-BitPerfect is an Android app that lets you plug a USB CD/DVD drive directly into your phone or tablet and rip your precious silver discs to glorious, lossless **FLAC** format. 🎶📁
+Once ripped, you can browse your local library, view lyrics and artist info, track listening stats, and play your music directly on your phone or route bit-perfect audio to external hardware.
 
-But wait, there's more! We don't just "rip" CDs like it's 2004. Oh no. We **VERIFY** them! 🕵️‍♂️🔍
+## Features
 
-### 🌟 Features that will make your audiophile heart sing 🌟
+* **Direct Phone-to-CD Ripping**: Plug in a USB CD/DVD drive over USB OTG and rip audio CDs directly on Android without needing a computer.
+* **AccurateRip Verification**: Verifies ripped tracks against the AccurateRip database (v1 and v2) to confirm your rip is bit-identical to verified reference rips.
+* **Drive Offsets & Calibration**: Automatically fetches known drive read offsets from the AccurateRip database. If your drive isn't recognized, BitPerfect prompts you to either enter the offset manually or run the built-in 3-disc **Calibration Wizard**.
+* **Drive Capability Detection & Cache Busting**: Detects whether your drive supports *Accurate Stream*, *C2 Error Pointers*, and audio caching, and performs decoy reads to flush drive caches during multi-pass secure extraction.
+* **Lossless FLAC Encoding**: Encodes ripped audio directly to lossless FLAC using Android's native `MediaCodec` and writes files wherever you choose via Android's Storage Access Framework (internal storage or SD card).
+* **Automatic Metadata, Cover Art & Lyrics**: Fetches disc tags, album artwork, artist bios, and lyrics from MusicBrainz, Cover Art Archive, iTunes/AudioDB, and lyrics services so your library is cleanly tagged from the start.
+* **Built-In Player & Output Plugins**: Browse and play your ripped library on-device, with dedicated output plugins for **USB DACs** and **WiiM** network streamers.
+* **Virtual CD Drive Mode**: Includes a virtual CD drive option in Settings so you can test ripping, verification, and metadata flows without physical drive hardware.
 
-* **AccurateRip™ Integration**: We check your rips against the legendary AccurateRip database (v1 & v2 algorithms!) to ensure your copy is mathematically identical to thousands of others. 💯✅
-* **Drive Capability Detection**: We interrogate your USB drive like a 90s action hero. We find out if it supports *Accurate Stream*, *C2 Error Pointers*, and if it has a *Cache*. 🕵️‍♀️💿
-* **Cache Busting**: Oh, your drive thinks it's smart by caching audio data? 🧠 We do decoy reads to flush that cache and force the drive to *actually* read the disc during multi-pass secure reads! Take that, firmware! 💥🤛
-* **Drive Offsets**: We handle read offsets automatically. We even auto-calibrate! 🎛️📐
-* **Lossless FLAC Encoding**: Encoded using Android's native MediaCodec for that sweet, sweet compression without losing a single zero or one. 📉💎
-* **Metadata Fetching**: Because nobody wants to listen to `Track01.flac`. We fetch album art and tags so your library looks as good as it sounds. 🖼️🏷️
-* **USB OTG Magic**: Just plug in your mass storage CD drive and watch the magic happen. 🪄📲
-* **Storage Access Framework**: Save your precious FLACs wherever you want—internal storage, SD card, or your secret audiophile vault. 💾🏦
+## How to Use
 
-## 🛠️ How to use (The Ritual) 🕯️
+1. **Install BitPerfect** on your Android phone or tablet.
+2. **Connect a USB CD/DVD drive** using a USB-C / USB OTG cable or adapter, and grant USB device permission when prompted.
+3. **Configure your drive offset** if prompted (automatic for recognized drives, or enter manually / calibrate using the wizard).
+4. **Insert an audio CD**—BitPerfect reads the Table of Contents (TOC) and automatically fetches album metadata and cover art.
+5. **Choose a destination folder** and tap **Rip** to extract lossless FLAC tracks and verify them with AccurateRip.
 
-1. **Get the app**: Install BitPerfect on your Android device. 📱
-2. **Get the hardware**: Find a USB CD/DVD drive and an OTG (On-The-Go) adapter. 🔌
-3. **The Connection**: Plug the drive into your phone. (Grant those USB permissions like a boss! 👑)
-4. **The Offering**: Insert a CD. 💿
-5. **The Magic**: Watch the app read the TOC (Table of Contents), fetch metadata, and prepare for extraction. 📊
-6. **The Rip**: Hit "Start Secure Rip" and watch the sectors fly by. 🏎️💨
-7. **The Validation**: Bask in the glory of the AccurateRip verification match. 🏆🎧
+## Architecture & Tech Stack
 
-## 🤓 For the Nerds (You know who you are) 🤓
+For contributors exploring the codebase (`Kotlin`, `Jetpack Compose`, `Coroutines`, `Ktor`):
 
-Under the hood, BitPerfect speaks fluent SCSI commands (like `READ TOC`, `TEST UNIT READY`, and `READ CD`). We handle MMC-compliant ADR and Control parsing, MSF/LBA conversions, and we even have a Virtual SCSI Driver for testing! 🧪💻
+* **`:app`** — Material 3 Jetpack Compose UI, music library, player, calibration wizard, and Settings.
+* **`:core`** — USB Mass Storage / SCSI MMC command layer (`INQUIRY`, `TEST UNIT READY`, `READ TOC`, `READ CD`), sector overlap verification, AccurateRip v1/v2 verification, drive offset management, and metadata repositories.
+* **`:plugin-usb-dac`** — Direct USB Audio Class (UAC) output plugin for external USB DACs.
+* **`:plugin-wiim`** — Output plugin for WiiM streaming devices.
 
-If you speak Kotlin, Coroutines, and Ktor, you're going to love this codebase. 🤖❤️
+## Contributing
 
-## 🤝 Contributing 🤝
-
-Found a bug? 🐛 Want to add support for some obscure 1980s drive? 💾 Open an issue or send a pull request! We love fellow bit-chasers. 🏃‍♂️💨
-
----
-
-*Now go forth and rip your CDs perfectly! Your ears will thank you.* 🎧👂✨
+Found a bug or want to improve support for an optical drive or output device? Open an issue or submit a pull request.

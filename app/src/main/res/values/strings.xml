@@ -14,4 +14,19 @@
         <item quantity="one">%1$d Album</item>
         <item quantity="other">%1$d Albums</item>
     </plurals>
+
+    <string name="unknown_offset_title">Unknown Drive Read Offset</string>
+    <string name="unknown_offset_description">BitPerfect does not know the AccurateRip read offset for this drive yet. Enter a known sample offset or run the 3-disc calibration wizard.</string>
+    <string name="unknown_offset_manual_label">Option 1: Enter known offset</string>
+    <string name="unknown_offset_input_label">Sample offset</string>
+    <string name="unknown_offset_input_placeholder">e.g. +667 or -12</string>
+    <string name="unknown_offset_input_hint">Signed sample count (e.g. +6, -472, 0)</string>
+    <string name="unknown_offset_invalid_input">Enter a whole number between -10000 and +10000</string>
+    <string name="unknown_offset_save_button">Save Offset</string>
+    <string name="unknown_offset_calibrate_wizard_button">Start Calibration Wizard</string>
+    <string name="unknown_offset_later_button">Not Now</string>
+    <string name="unknown_offset_banner_title">Drive read offset unknown</string>
+    <string name="unknown_offset_banner_subtitle">%1$s needs a sample offset for AccurateRip verification.</string>
+    <string name="unknown_offset_enter_short">Enter Offset</string>
+    <string name="unknown_offset_calibrate_short">Calibrate</string>
 </resources>

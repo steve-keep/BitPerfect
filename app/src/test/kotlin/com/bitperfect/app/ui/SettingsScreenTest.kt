@@ -6,7 +6,9 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -186,5 +188,61 @@ class SettingsScreenTest {
         statusFlow.value = com.bitperfect.app.usb.DriveStatus.Empty(virtualInfo.copy(devicePath = "/dev/bus/usb/001/002"))
         composeTestRule.waitForIdle()
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("simulation_mode_badge")).assertDoesNotExist()
+    }
+
+    @Test
+    fun verifySettingsUnknownDriveCardOpensOffsetDialogAndSavesManualOffset() {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        application.getSharedPreferences("calibrated_offsets_prefs", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .clear()
+            .commit()
+
+        val driveInfo = com.bitperfect.app.usb.DriveInfo(
+            vendor = "VIRTUAL",
+            model = "CD-ROM SIMULATOR",
+            firmware = "1.0",
+            isOptical = true,
+            devicePath = "virtual://sim"
+        )
+        val mockViewModel = org.mockito.Mockito.mock(AppViewModel::class.java)
+        org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(
+            kotlinx.coroutines.flow.MutableStateFlow(com.bitperfect.app.usb.DriveStatus.Empty(driveInfo))
+        )
+        org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.discMetadata).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+
+        val settingsManager = SettingsManager(application)
+        val driveOffsetRepository = DriveOffsetRepository(application)
+        val isLoadedField = DriveOffsetRepository::class.java.getDeclaredField("_isLoaded").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        (isLoadedField.get(driveOffsetRepository) as kotlinx.coroutines.flow.MutableStateFlow<Boolean>).value = true
+
+        composeTestRule.setContent {
+            SettingsScreen(
+                settingsManager = settingsManager,
+                driveOffsetRepository = driveOffsetRepository,
+                viewModel = mockViewModel,
+                onCalibrateOffsetClick = {}
+            )
+        }
+
+        val driveCard = composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("settings_drive_status_card"))
+        driveCard.performScrollTo()
+        driveCard.performClick()
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("unknown_offset_dialog")).assertIsDisplayed()
+        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("manual_offset_input"))
+            .performScrollTo()
+            .performTextInput("-12")
+        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("save_manual_offset_button"))
+            .performScrollTo()
+            .assertIsEnabled()
+            .performClick()
+        composeTestRule.waitForIdle()
+
+        org.junit.Assert.assertEquals(-12, driveOffsetRepository.findOffset("VIRTUAL", "CD-ROM SIMULATOR")?.offset)
+        composeTestRule.onNodeWithText("Read offset: -12 samples").assertIsDisplayed()
     }
 }

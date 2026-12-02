@@ -14,11 +14,16 @@ import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.defaultRequest
 import io.ktor.client.request.get
 import io.ktor.client.request.header
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
@@ -30,11 +35,20 @@ import java.io.File
 class MusicBrainzRepository(private val context: Context) {
     companion object {
         const val CACHE_EXPIRY_MS = 60L * 60 * 1000 // 1 hour
+        const val MIN_REQUEST_INTERVAL_MS = 1050L
+        const val MAX_RETRY_ATTEMPTS = 3
+        const val BASE_RETRY_DELAY_MS = 1100L
+        const val MAX_RETRY_DELAY_MS = 5000L
     }
 
     private val TAG = "MusicBrainzRepository"
 
     private val json = Json { ignoreUnknownKeys = true }
+
+    private var delayFn: suspend (Long) -> Unit = { delay(it) }
+    private var nowMsFn: () -> Long = { System.currentTimeMillis() }
+    private val requestMutex = Mutex()
+    private var lastRequestTimeMs = 0L
 
     private var client = HttpClient(OkHttp) {
         install(ContentNegotiation) {
@@ -52,7 +66,14 @@ class MusicBrainzRepository(private val context: Context) {
         }
     }
 
-    internal constructor(context: Context, engine: HttpClientEngine) : this(context) {
+    internal constructor(
+        context: Context,
+        engine: HttpClientEngine,
+        nowMsFn: () -> Long = { System.currentTimeMillis() },
+        delayFn: suspend (Long) -> Unit = { delay(it) }
+    ) : this(context) {
+        this.nowMsFn = nowMsFn
+        this.delayFn = delayFn
         client = HttpClient(engine) {
             install(ContentNegotiation) {
                 json(json)
@@ -61,6 +82,41 @@ class MusicBrainzRepository(private val context: Context) {
             defaultRequest {
                 header("User-Agent", "BitPerfect/1.0 (https://github.com/steve-keep/BitPerfect)")
             }
+        }
+    }
+
+    private suspend fun getWithRetry(url: String): HttpResponse {
+        var attempt = 1
+        while (true) {
+            val response = requestMutex.withLock {
+                val now = nowMsFn()
+                val elapsed = now - lastRequestTimeMs
+                if (lastRequestTimeMs > 0L && elapsed < MIN_REQUEST_INTERVAL_MS) {
+                    delayFn(MIN_REQUEST_INTERVAL_MS - elapsed)
+                }
+                val resp = client.get(url)
+                lastRequestTimeMs = nowMsFn()
+                resp
+            }
+
+            val isBusyOrRateLimited = response.status == HttpStatusCode.ServiceUnavailable ||
+                response.status == HttpStatusCode.TooManyRequests
+            if (!isBusyOrRateLimited || attempt >= MAX_RETRY_ATTEMPTS) {
+                return response
+            }
+
+            val retryAfterSeconds = response.headers[HttpHeaders.RetryAfter]?.trim()?.toLongOrNull()
+            val waitMs = if (retryAfterSeconds != null && retryAfterSeconds > 0L) {
+                (retryAfterSeconds * 1000L).coerceIn(500L, MAX_RETRY_DELAY_MS)
+            } else {
+                (BASE_RETRY_DELAY_MS * attempt).coerceAtMost(MAX_RETRY_DELAY_MS)
+            }
+            AppLogger.w(
+                TAG,
+                "MusicBrainz returned ${response.status} on attempt $attempt/$MAX_RETRY_ATTEMPTS; retrying in ${waitMs}ms"
+            )
+            delayFn(waitMs)
+            attempt++
         }
     }
 
@@ -106,7 +162,7 @@ class MusicBrainzRepository(private val context: Context) {
         try {
             AppLogger.d(TAG, "Fetching metadata from MusicBrainz for discId: $discId")
             val url = "https://musicbrainz.org/ws/2/discid/$discId?fmt=json&inc=artist-credits+recordings+tags+genres"
-            val httpResponse = client.get(url)
+            val httpResponse = getWithRetry(url)
 
             if (httpResponse.status == HttpStatusCode.NotFound) {
                 AppLogger.d(TAG, "Disc ID not found, attempting TOC fuzzy lookup")
@@ -114,7 +170,7 @@ class MusicBrainzRepository(private val context: Context) {
             }
 
             if (httpResponse.status != HttpStatusCode.OK) {
-                AppLogger.e(TAG, "MusicBrainz API error: ${httpResponse.status} - ${httpResponse.bodyAsText()}")
+                AppLogger.w(TAG, "MusicBrainz API unavailable (${httpResponse.status}): ${httpResponse.bodyAsText()}")
                 return@withContext null
             }
 
@@ -139,7 +195,7 @@ class MusicBrainzRepository(private val context: Context) {
                     val tocStr = computeMusicBrainzTocString(toc)
                     val tocUrl = "https://musicbrainz.org/ws/2/discid/-?toc=$tocStr&fmt=json&inc=artist-credits+recordings+tags+genres&cdstubs=no"
 
-                    val tocHttpResponse = client.get(tocUrl)
+                    val tocHttpResponse = getWithRetry(tocUrl)
                     if (tocHttpResponse.status == HttpStatusCode.OK) {
                         val tocResponseBody = tocHttpResponse.bodyAsText()
                         val tocResponse: MbDiscIdResponse = json.decodeFromString(tocResponseBody)
@@ -185,9 +241,9 @@ class MusicBrainzRepository(private val context: Context) {
         val url = "https://musicbrainz.org/ws/2/discid/-?toc=$tocStr&fmt=json&inc=artist-credits+recordings+tags+genres&cdstubs=no"
 
         AppLogger.d(TAG, "TOC fuzzy lookup: $url")
-        val httpResponse = client.get(url)
+        val httpResponse = getWithRetry(url)
         if (httpResponse.status != HttpStatusCode.OK) {
-            AppLogger.e(TAG, "TOC fuzzy lookup failed: ${httpResponse.status} - ${httpResponse.bodyAsText()}")
+            AppLogger.w(TAG, "TOC fuzzy lookup unavailable (${httpResponse.status}): ${httpResponse.bodyAsText()}")
             return null
         }
 

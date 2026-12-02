@@ -285,11 +285,13 @@ class UsbDriveDetector(
     }
 
     private suspend fun interrogateVirtualDevice(vTransport: VirtualCdTransport) {
+        if (virtualTransport !== vTransport) return
         UsbDebugLogger.log("interrogateVirtualDevice: preset=${vTransport.preset.name}")
         pollingJob?.cancel()
         pollingJob = null
         cleanupConnection()
 
+        if (virtualTransport !== vTransport) return
         _driveStatus.value = DriveStatus.Connecting()
         targetDeviceName = VirtualCdTransport.VIRTUAL_DEVICE_PATH
         targetVendorId = 0x1D6B

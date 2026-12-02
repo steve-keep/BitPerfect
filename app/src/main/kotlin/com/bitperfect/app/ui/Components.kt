@@ -547,6 +547,9 @@ fun DeviceList(
     modifier: Modifier = Modifier,
     viewModel: AppViewModel,
     bannerState: RipBannerState,
+    unknownOffsetDrive: com.bitperfect.app.usb.DriveInfo? = null,
+    onEnterOffsetClick: () -> Unit = {},
+    onCalibrateOffsetClick: () -> Unit = {},
     onNavigateToTrackList: () -> Unit = {},
     onViewCd: () -> Unit = {}
 ) {
@@ -688,6 +691,14 @@ fun DeviceList(
                         )
                     }
                 }
+            }
+            if (unknownOffsetDrive != null && !bannerState.isVisible) {
+                Spacer(modifier = Modifier.height(10.dp))
+                UnknownDriveOffsetBanner(
+                    driveInfo = unknownOffsetDrive,
+                    onEnterOffsetClick = onEnterOffsetClick,
+                    onCalibrateClick = onCalibrateOffsetClick
+                )
             }
         }
     }

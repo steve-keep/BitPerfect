@@ -22,14 +22,22 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.decodeFromString
 import java.io.File
 
-class DriveOffsetRepository(private val context: Context) {
+class DriveOffsetRepository private constructor(
+    private val context: Context,
+    clientOverride: HttpClient?,
+    @Suppress("UNUSED_PARAMETER") marker: Unit
+) {
+    constructor(context: Context) : this(context, null, Unit)
+
+    internal constructor(context: Context, client: HttpClient) : this(context, client, Unit)
+
     private val TAG = "DriveOffsetRepository"
     private val CACHE_FILE_NAME = "drive_offsets_cache.json"
     private val OFFSETS_URL = "https://raw.githubusercontent.com/steve-keep/BitPerfect/refs/heads/main/data/drive-offsets.json"
 
     private val json = Json { ignoreUnknownKeys = true }
 
-    private val client = HttpClient(OkHttp) {
+    private val client: HttpClient = clientOverride ?: HttpClient(OkHttp) {
         install(ContentNegotiation) {
             json(json)
             json(json, contentType = ContentType.Text.Plain)
@@ -42,10 +50,23 @@ class DriveOffsetRepository(private val context: Context) {
     private val _generatedAt = MutableStateFlow<String?>(null)
     val generatedAt: StateFlow<String?> = _generatedAt.asStateFlow()
 
+    private val _isLoaded = MutableStateFlow(false)
+    val isLoaded: StateFlow<Boolean> = _isLoaded.asStateFlow()
+
+    private val _offsetRevision = MutableStateFlow(0)
+    val offsetRevision: StateFlow<Int> = _offsetRevision.asStateFlow()
+
     suspend fun initialize() {
         withContext(Dispatchers.IO) {
-            loadFromCache()
-            fetchAndCache()
+            try {
+                loadFromCache()
+                if (_offsets.value != null) {
+                    _isLoaded.value = true
+                }
+                fetchAndCache()
+            } finally {
+                _isLoaded.value = true
+            }
         }
     }
 
@@ -91,7 +112,8 @@ class DriveOffsetRepository(private val context: Context) {
 
         prefs.edit().putInt(key, offset).apply()
 
-        // Trigger UI recomposition by emitting a new list
+        // Notify observers even when _offsets is null (offline) or structurally unchanged
+        _offsetRevision.value = _offsetRevision.value + 1
         _offsets.value = _offsets.value?.toList()
         AppLogger.d(TAG, "Saved calibrated offset $offset for drive $key")
     }

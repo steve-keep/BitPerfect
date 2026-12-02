@@ -50,8 +50,11 @@ fun SettingsScreen(
 
     var outputFolderUri by remember { mutableStateOf(settingsManager.outputFolderUri) }
 
-    // Observe the offsets to trigger recomposition when data loads
+    // Observe offsets, initial load completion, and calibration revisions
     val offsets by driveOffsetRepository.offsets.collectAsState()
+    val isOffsetsLoaded by driveOffsetRepository.isLoaded.collectAsState()
+    val offsetRevision by driveOffsetRepository.offsetRevision.collectAsState()
+    var showDriveOffsetDialog by remember { mutableStateOf(false) }
 
     val context = androidx.compose.ui.platform.LocalContext.current
 
@@ -255,31 +258,37 @@ fun SettingsScreen(
                 val driveStateIcon: androidx.compose.ui.graphics.vector.ImageVector?
                 val driveStateIconTint: Color
                 val driveStateTextColor: Color
-                var isWarningState = false
+                var isUnknownOffset = false
+                var driveStatusSubtitle: String? = null
 
                 if (driveInfo != null) {
-                    if (offsets == null) {
+                    if (offsets == null && !isOffsetsLoaded && offsetRevision == 0) {
                         // Data not loaded yet, use neutral state
                         driveStateColor = MaterialTheme.colorScheme.surfaceContainerHighest
                         driveStateIcon = null
                         driveStateIconTint = MaterialTheme.colorScheme.onSurface
                         driveStateTextColor = MaterialTheme.colorScheme.onSurface
                     } else {
-                        val offsetInfo = driveOffsetRepository.findOffset(driveInfo.vendor, driveInfo.model)
+                        val offsetInfo = remember(driveInfo.vendor, driveInfo.model, offsets, offsetRevision) {
+                            driveOffsetRepository.findOffset(driveInfo.vendor, driveInfo.model)
+                        }
                         if (offsetInfo != null) {
-                            if (offsetInfo.offset != null) {
+                            val knownOffset = offsetInfo.offset
+                            if (knownOffset != null) {
                                 // Match found with offset != null -> Green background
                                 driveStateColor = Color(0xFF4CAF50)
                                 driveStateIcon = Icons.Default.CheckCircle
                                 driveStateIconTint = Color.White
                                 driveStateTextColor = Color.White
+                                driveStatusSubtitle = "Read offset: ${AppViewModel.formatDriveOffset(knownOffset)} samples"
                             } else {
                                 // Match found with offset == null -> Yellow background
                                 driveStateColor = Color(0xFFFFC107)
                                 driveStateIcon = Icons.Default.Warning
                                 driveStateIconTint = Color.Black
                                 driveStateTextColor = Color.Black
-                                isWarningState = true
+                                isUnknownOffset = true
+                                driveStatusSubtitle = "Offset unknown — tap to enter or calibrate"
                             }
                         } else {
                             // No match found -> Red background
@@ -287,6 +296,10 @@ fun SettingsScreen(
                             driveStateIcon = Icons.Default.Report
                             driveStateIconTint = Color.White
                             driveStateTextColor = Color.White
+                            isUnknownOffset = driveInfo.isOptical
+                            if (driveInfo.isOptical) {
+                                driveStatusSubtitle = "Offset unknown — tap to enter or calibrate"
+                            }
                         }
                     }
                 } else {
@@ -302,9 +315,10 @@ fun SettingsScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 24.dp)
+                        .testTag("settings_drive_status_card")
                         .let {
-                            if (isWarningState) {
-                                it.clickable { onCalibrateOffsetClick() }
+                            if (isUnknownOffset) {
+                                it.clickable { showDriveOffsetDialog = true }
                             } else {
                                 it
                             }
@@ -316,24 +330,34 @@ fun SettingsScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(
-                                text = if (driveInfo != null) {
-                                    val vendor = driveInfo.vendor.ifBlank { "" }
-                                    val product = driveInfo.model.ifBlank { "" }
-                                    val displayName = if (vendor.isNotBlank() && product.isNotBlank()) {
-                                        "$vendor $product"
-                                    } else if (vendor.isNotBlank()) {
-                                        vendor
-                                    } else if (product.isNotBlank()) {
-                                        product
-                                    } else {
-                                        "Unknown Drive"
-                                    }
-                                    displayName
-                                } else "No drive connected",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = driveStateTextColor
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (driveInfo != null) {
+                                        val vendor = driveInfo.vendor.ifBlank { "" }
+                                        val product = driveInfo.model.ifBlank { "" }
+                                        val displayName = if (vendor.isNotBlank() && product.isNotBlank()) {
+                                            "$vendor $product"
+                                        } else if (vendor.isNotBlank()) {
+                                            vendor
+                                        } else if (product.isNotBlank()) {
+                                            product
+                                        } else {
+                                            "Unknown Drive"
+                                        }
+                                        displayName
+                                    } else "No drive connected",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = driveStateTextColor
+                                )
+                                if (driveStatusSubtitle != null) {
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = driveStatusSubtitle,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = driveStateTextColor.copy(alpha = 0.85f)
+                                    )
+                                }
+                            }
                             if (driveStateIcon != null) {
                                 Icon(
                                     imageVector = driveStateIcon,
@@ -345,7 +369,6 @@ fun SettingsScreen(
                         }
                     }
                 }
-
                 Spacer(modifier = Modifier.height(16.dp))
 
                 if (driveInfo != null) {
@@ -440,6 +463,23 @@ fun SettingsScreen(
         item {
             Spacer(modifier = Modifier.height(24.dp))
         }
+    }
+
+    if (showDriveOffsetDialog && driveInfo != null) {
+        UnknownDriveOffsetDialog(
+            driveInfo = driveInfo,
+            onSaveManualOffset = { offset ->
+                driveOffsetRepository.saveCalibratedOffset(driveInfo.vendor, driveInfo.model, offset)
+                showDriveOffsetDialog = false
+            },
+            onStartCalibration = {
+                showDriveOffsetDialog = false
+                onCalibrateOffsetClick()
+            },
+            onDismiss = {
+                showDriveOffsetDialog = false
+            }
+        )
     }
 }
 

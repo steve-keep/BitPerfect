@@ -73,6 +73,8 @@ import org.jaudiotagger.tag.flac.FlacTag
 import org.jaudiotagger.tag.vorbiscomment.VorbisCommentTag
 import com.bitperfect.app.output.OutputRepository
 import com.bitperfect.core.output.OutputDevice
+import com.bitperfect.core.services.DriveOffsetRepository
+import com.bitperfect.app.usb.DriveInfo
 data class TrackListViewState(
     val title: String,
     val artistName: String,
@@ -100,7 +102,8 @@ open class AppViewModel(
     private val libraryRepository: LibraryRepository = LibraryRepository(application),
     private val ioDispatcher: CoroutineDispatcher = kotlinx.coroutines.Dispatchers.IO,
     private val lookupMusicBrainz: suspend (DiscToc) -> DiscMetadata? = { MusicBrainzRepository(application).lookup(it) },
-    private val artworkResolver: com.bitperfect.core.services.ArtworkResolver = com.bitperfect.core.services.ArtworkResolverImpl(application)
+    private val artworkResolver: com.bitperfect.core.services.ArtworkResolver = com.bitperfect.core.services.ArtworkResolverImpl(application),
+    private val driveOffsetRepository: DriveOffsetRepository = DriveOffsetRepository(application)
 ) : AndroidViewModel(application) {
 
     private val settingsManager = SettingsManager(application)
@@ -253,6 +256,14 @@ open class AppViewModel(
 
     private val _uiEvent = MutableSharedFlow<String>(replay = 0, extraBufferCapacity = 1)
     val uiEvent: SharedFlow<String> = _uiEvent.asSharedFlow()
+
+    private val _unknownOffsetDrive = MutableStateFlow<DriveInfo?>(null)
+    open val unknownOffsetDrive: StateFlow<DriveInfo?> = _unknownOffsetDrive.asStateFlow()
+
+    private val _showUnknownOffsetDialog = MutableStateFlow(false)
+    open val showUnknownOffsetDialog: StateFlow<Boolean> = _showUnknownOffsetDialog.asStateFlow()
+
+    private var lastPromptedDriveKey: String? = null
 
     val isRipping: StateFlow<Boolean> = ripRepository.isRipping
 
@@ -441,6 +452,37 @@ open class AppViewModel(
         viewModelScope.launch {
             libraryRepository.onLibraryUpdated.collect {
                 loadLibraryLists()
+            }
+        }
+
+        viewModelScope.launch {
+            combine(
+                driveStatus,
+                driveOffsetRepository.offsets,
+                driveOffsetRepository.offsetRevision,
+                driveOffsetRepository.isLoaded
+            ) { status, offsets, _, isLoaded ->
+                evaluateUnknownOffsetDrive(status, offsets, isLoaded)
+            }.collect { driveInfo ->
+                _unknownOffsetDrive.value = driveInfo
+                if (driveInfo != null) {
+                    val key = driveConnectionKey(driveInfo)
+                    if (key != lastPromptedDriveKey && !ripRepository.isRipping.value) {
+                        lastPromptedDriveKey = key
+                        _showUnknownOffsetDialog.value = true
+                    }
+                } else {
+                    _showUnknownOffsetDialog.value = false
+                    val currentStatus = driveStatus.value
+                    if (
+                        currentStatus is DriveStatus.NoDrive ||
+                        currentStatus is DriveStatus.NotOptical ||
+                        currentStatus is DriveStatus.PermissionDenied ||
+                        currentStatus is DriveStatus.Connecting
+                    ) {
+                        lastPromptedDriveKey = null
+                    }
+                }
             }
         }
 
@@ -1291,16 +1333,81 @@ open class AppViewModel(
 
 
 
+    fun openUnknownOffsetDialog() {
+        if (_unknownOffsetDrive.value != null) {
+            _showUnknownOffsetDialog.value = true
+        }
+    }
+
+    fun dismissUnknownOffsetDialog() {
+        _showUnknownOffsetDialog.value = false
+    }
+
+    fun saveManualDriveOffset(vendor: String, product: String, offset: Int) {
+        driveOffsetRepository.saveCalibratedOffset(vendor, product, offset)
+        _showUnknownOffsetDialog.value = false
+        viewModelScope.launch {
+            _uiEvent.emit("Saved read offset ${formatDriveOffset(offset)} samples")
+        }
+    }
+
+    private fun evaluateUnknownOffsetDrive(
+        status: DriveStatus,
+        offsets: List<com.bitperfect.core.models.DriveOffset>?,
+        isLoaded: Boolean
+    ): DriveInfo? {
+        if (!isLoaded && offsets == null) return null
+        val info = when (status) {
+            is DriveStatus.Empty,
+            is DriveStatus.Open,
+            is DriveStatus.SpinningUp,
+            is DriveStatus.DetectingDisc,
+            is DriveStatus.Ejecting,
+            is DriveStatus.DiscReady -> status.info
+            else -> null
+        } ?: return null
+
+        if (!info.isOptical) return null
+        if (info.vendor.isBlank() && info.model.isBlank()) return null
+
+        val offsetInfo = driveOffsetRepository.findOffset(info.vendor, info.model)
+        return if (offsetInfo?.offset == null) info else null
+    }
+
+    private fun driveConnectionKey(info: DriveInfo): String {
+        return "${info.devicePath}|${info.vendor.trim().lowercase()}|${info.model.trim().lowercase()}"
+    }
+
     fun getSimilarArtistThumbnailUrl(artistName: String): String? =
 
         libraryRepository.getArtistThumbnailUrl(artistName, settingsManager.outputFolderUri)
 
     companion object {
-        fun factory(application: Application): ViewModelProvider.Factory =
+        const val MIN_DRIVE_OFFSET = -10000
+        const val MAX_DRIVE_OFFSET = 10000
+
+        fun parseDriveOffsetInput(raw: String): Int? {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return null
+            val parsed = trimmed.toIntOrNull() ?: return null
+            return if (parsed in MIN_DRIVE_OFFSET..MAX_DRIVE_OFFSET) parsed else null
+        }
+
+        fun formatDriveOffset(offset: Int): String = if (offset > 0) "+$offset" else "$offset"
+
+        fun factory(
+            application: Application,
+            driveOffsetRepository: DriveOffsetRepository? = null
+        ): ViewModelProvider.Factory =
             viewModelFactory {
                 initializer {
                     val app = application as BitPerfectApplication
-                    AppViewModel(application, app.playerRepository, app.outputRepository)
+                    AppViewModel(
+                        application = application,
+                        playerRepository = app.playerRepository,
+                        outputRepository = app.outputRepository,
+                        driveOffsetRepository = driveOffsetRepository ?: DriveOffsetRepository(application)
+                    )
                 }
             }
     }

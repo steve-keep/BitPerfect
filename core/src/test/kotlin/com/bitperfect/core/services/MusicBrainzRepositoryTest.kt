@@ -649,4 +649,131 @@ class MusicBrainzRepositoryTest {
 
         cacheFile.delete() // clean up the directory
     }
+
+    @Test
+    fun `lookup retries on 503 ServiceUnavailable and succeeds on subsequent 200`(): Unit = runBlocking {
+        val toc = getSyntheticToc()
+        val discId = computeMusicBrainzDiscId(toc)
+        File(context.cacheDir, "mb_$discId.json").delete()
+
+        val recordedDelays = mutableListOf<Long>()
+        var attempts = 0
+        val mockJson = """
+            {
+                "releases": [
+                    {
+                        "id": "release-retry-ok",
+                        "title": "Retry Success Album",
+                        "artist-credit": [{ "artist": { "name": "Retry Artist" } }],
+                        "media": [{ "position": 1, "discs": [{"id": "$discId"}], "tracks": [{ "title": "Track One" }] }]
+                    }
+                ]
+            }
+        """.trimIndent()
+
+        val mockEngine = MockEngine { _ ->
+            attempts++
+            if (attempts < 3) {
+                respond(
+                    content = """{"error": "The MusicBrainz web server is currently busy. Please try again later."}""",
+                    status = HttpStatusCode.ServiceUnavailable,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+            } else {
+                respond(
+                    content = mockJson,
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+            }
+        }
+
+        var virtualClock = 100_000L
+        val repository = MusicBrainzRepository(
+            context = context,
+            engine = mockEngine,
+            nowMsFn = { virtualClock },
+            delayFn = { delayMs ->
+                recordedDelays.add(delayMs)
+                virtualClock += delayMs
+            }
+        )
+        val metadata = repository.lookup(toc)
+
+        assertEquals(3, attempts)
+        assertEquals(listOf(MusicBrainzRepository.BASE_RETRY_DELAY_MS, MusicBrainzRepository.BASE_RETRY_DELAY_MS * 2), recordedDelays)
+        assertNotNull(metadata)
+        assertEquals("Retry Success Album", metadata?.albumTitle)
+        File(context.cacheDir, "mb_$discId.json").delete()
+    }
+
+    @Test
+    fun `lookup respects Retry-After header when MusicBrainz returns 503`(): Unit = runBlocking {
+        val toc = getSyntheticToc()
+        val discId = computeMusicBrainzDiscId(toc)
+        File(context.cacheDir, "mb_$discId.json").delete()
+
+        val recordedDelays = mutableListOf<Long>()
+        var attempts = 0
+        val mockEngine = MockEngine { _ ->
+            attempts++
+            if (attempts == 1) {
+                respond(
+                    content = """{"error": "busy"}""",
+                    status = HttpStatusCode.ServiceUnavailable,
+                    headers = headersOf(HttpHeaders.RetryAfter, listOf("2"))
+                )
+            } else {
+                respond(
+                    content = """{"releases": []}""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+            }
+        }
+
+        var virtualClock = 100_000L
+        val repository = MusicBrainzRepository(
+            context = context,
+            engine = mockEngine,
+            nowMsFn = { virtualClock },
+            delayFn = { delayMs ->
+                recordedDelays.add(delayMs)
+                virtualClock += delayMs
+            }
+        )
+        repository.lookup(toc)
+
+        assertEquals(2, attempts)
+        assertEquals(listOf(2000L), recordedDelays)
+    }
+
+    @Test
+    fun `lookup returns null gracefully after exhausting 503 retries`(): Unit = runBlocking {
+        val toc = getSyntheticToc()
+        val discId = computeMusicBrainzDiscId(toc)
+        File(context.cacheDir, "mb_$discId.json").delete()
+
+        var attempts = 0
+        val mockEngine = MockEngine { _ ->
+            attempts++
+            respond(
+                content = """{"error": "The MusicBrainz web server is currently busy. Please try again later."}""",
+                status = HttpStatusCode.ServiceUnavailable,
+                headers = headersOf(HttpHeaders.ContentType, "application/json")
+            )
+        }
+
+        var virtualClock = 100_000L
+        val repository = MusicBrainzRepository(
+            context = context,
+            engine = mockEngine,
+            nowMsFn = { virtualClock },
+            delayFn = { delayMs -> virtualClock += delayMs }
+        )
+        val metadata = repository.lookup(toc)
+
+        assertEquals(MusicBrainzRepository.MAX_RETRY_ATTEMPTS, attempts)
+        assertNull(metadata)
+    }
 }

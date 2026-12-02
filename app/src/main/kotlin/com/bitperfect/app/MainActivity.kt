@@ -65,10 +65,10 @@ import com.bitperfect.core.utils.SettingsManager
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
-    private lateinit var driveOffsetRepository: DriveOffsetRepository
+    private val driveOffsetRepository: DriveOffsetRepository by lazy { DriveOffsetRepository(applicationContext) }
     private lateinit var settingsManager: SettingsManager
 
-    private val appViewModel: AppViewModel by viewModels { AppViewModel.factory(application) }
+    private val appViewModel: AppViewModel by viewModels { AppViewModel.factory(application, driveOffsetRepository) }
 
     private fun promptBatteryOptimizationIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -149,7 +149,6 @@ class MainActivity : ComponentActivity() {
             requestPermissionLauncher.launch(permissionsToRequest.toTypedArray())
         }
 
-        driveOffsetRepository = DriveOffsetRepository(this)
         lifecycleScope.launch {
             driveOffsetRepository.initialize()
         }
@@ -211,6 +210,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+
             val fallbackColor = MaterialTheme.colorScheme.primary
             val displayColor = if (dominantColor == Color(0xFF141414)) fallbackColor else dominantColor
 
@@ -225,6 +225,11 @@ class MainActivity : ComponentActivity() {
 
             val driveStatus by appViewModel.driveStatus.collectAsState()
             val dacState by appViewModel.dacState.collectAsState()
+            val unknownOffsetDrive by appViewModel.unknownOffsetDrive.collectAsStateWithLifecycle()
+            val showUnknownOffsetDialog by appViewModel.showUnknownOffsetDialog.collectAsStateWithLifecycle()
+            val isRipping by appViewModel.isRipping.collectAsStateWithLifecycle()
+            val currentBackStackEntry by navController.currentBackStackEntryAsState()
+            val currentRoute = currentBackStackEntry?.destination?.route
 
             val activeDevice by appViewModel.activeDevice.collectAsState()
             val availableDevices by appViewModel.availableDevices.collectAsState()
@@ -442,6 +447,13 @@ class MainActivity : ComponentActivity() {
                                         viewModel = appViewModel,
                                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
                                         bannerState = bannerState,
+                                        unknownOffsetDrive = unknownOffsetDrive,
+                                        onEnterOffsetClick = {
+                                            appViewModel.openUnknownOffsetDialog()
+                                        },
+                                        onCalibrateOffsetClick = {
+                                            navController.navigate(AppRoutes.Calibration)
+                                        },
                                         onNavigateToTrackList = {
                                             navController.navigate(AppRoutes.TrackList)
                                         },
@@ -649,6 +661,32 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+            }
+
+            val pendingOffsetDrive = unknownOffsetDrive
+            if (
+                showUnknownOffsetDialog &&
+                pendingOffsetDrive != null &&
+                currentRoute != AppRoutes.Calibration &&
+                !isRipping
+            ) {
+                UnknownDriveOffsetDialog(
+                    driveInfo = pendingOffsetDrive,
+                    onSaveManualOffset = { offset ->
+                        appViewModel.saveManualDriveOffset(
+                            pendingOffsetDrive.vendor,
+                            pendingOffsetDrive.model,
+                            offset
+                        )
+                    },
+                    onStartCalibration = {
+                        appViewModel.dismissUnknownOffsetDialog()
+                        navController.navigate(AppRoutes.Calibration)
+                    },
+                    onDismiss = {
+                        appViewModel.dismissUnknownOffsetDialog()
+                    }
+                )
             }
 
             if (showOutputSheet) {
