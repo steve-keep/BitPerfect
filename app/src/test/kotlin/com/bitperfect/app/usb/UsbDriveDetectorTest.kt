@@ -1186,4 +1186,72 @@ class UsbDriveDetectorTest {
         assertEquals(DriveStatus.NoDrive, detector.driveStatus.value)
         detector.destroy()
     }
+
+    @Test
+    fun `pausePolling waits for active TUR transfer before returning on background thread`() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val turStarted = java.util.concurrent.CountDownLatch(1)
+        val allowTurFinish = java.util.concurrent.CountDownLatch(1)
+        val turFinished = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val slowTurTransport = object : VirtualEndpointlessTransport {
+            override fun nextTag(): Int = 101
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, length: Int, timeout: Int): Int = -1
+            override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int = -1
+            override fun bulkTransferOut(buffer: ByteArray, length: Int, timeout: Int): Int {
+                val opcode = buffer[15].toInt() and 0xFF
+                if (opcode == 0x00) { // TUR
+                    turStarted.countDown()
+                    allowTurFinish.await()
+                }
+                return length
+            }
+            override fun bulkTransferIn(buffer: ByteArray, length: Int, timeout: Int): Int {
+                val csw = ByteArray(13)
+                java.nio.ByteBuffer.wrap(csw).order(java.nio.ByteOrder.LITTLE_ENDIAN).apply {
+                    putInt(0x53425355)
+                    putInt(101)
+                }
+                System.arraycopy(csw, 0, buffer, 0, minOf(length, 13))
+                turFinished.set(true)
+                return 13
+            }
+            override fun bulkTransferIn(buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int =
+                bulkTransferIn(buffer, length, timeout)
+        }
+
+        val detector = UsbDriveDetector(context)
+        val transportField = UsbDriveDetector::class.java.getDeclaredField("transport")
+        transportField.isAccessible = true
+        transportField.set(detector, slowTurTransport)
+
+        val statusField = UsbDriveDetector::class.java.getDeclaredField("_driveStatus")
+        statusField.isAccessible = true
+        val info = DriveInfo("TEST", "DRIVE", null, true)
+        @Suppress("UNCHECKED_CAST")
+        (statusField.get(detector) as kotlinx.coroutines.flow.MutableStateFlow<DriveStatus>).value =
+            DriveStatus.SpinningUp(info) // 500ms poll interval
+
+        val startPollingMethod = UsbDriveDetector::class.java.getDeclaredMethod("startPollingLoop", DriveInfo::class.java)
+        startPollingMethod.isAccessible = true
+        startPollingMethod.invoke(detector, info)
+
+        assertTrue("Expected TUR poll to start", turStarted.await(3, java.util.concurrent.TimeUnit.SECONDS))
+
+        val pauseReturned = java.util.concurrent.CountDownLatch(1)
+        val observedTurFinishedWhenPauseReturned = java.util.concurrent.atomic.AtomicBoolean(false)
+        Thread {
+            detector.pausePolling()
+            observedTurFinishedWhenPauseReturned.set(turFinished.get())
+            pauseReturned.countDown()
+        }.start()
+
+        Thread.sleep(100)
+        assertEquals("pausePolling must wait for active TUR CSW", 1L, pauseReturned.count)
+
+        allowTurFinish.countDown()
+        assertTrue("pausePolling should complete after TUR CSW finishes", pauseReturned.await(3, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue("TUR must have completed before pausePolling returned", observedTurFinishedWhenPauseReturned.get())
+        detector.destroy()
+    }
 }

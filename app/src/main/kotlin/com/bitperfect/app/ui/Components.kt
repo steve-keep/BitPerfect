@@ -40,6 +40,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.semantics.scrollBy
 import androidx.compose.ui.semantics.scrollToIndex
 import androidx.compose.ui.semantics.semantics
@@ -54,6 +55,8 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -134,13 +137,48 @@ private fun Modifier.axisLockedHorizontalScroll(
             val touchSlop = viewConfiguration.touchSlop
             val maxVelocity = viewConfiguration.maximumFlingVelocity
             val velocityTracker = VelocityTracker()
+            var activeScrollJob: Job? = null
 
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
+                if (activeScrollJob?.isActive == true) {
+                    activeScrollJob?.cancel()
+                    activeScrollJob = null
+                }
+
+                velocityTracker.resetTracking()
+                velocityTracker.addPointerInputChange(down)
+
                 var activePointerId = down.id
                 val startPos = down.position
                 var lockedHorizontal = false
                 var dragChannel: Channel<Float>? = null
+                var flingVelocityDeferred: CompletableDeferred<Float>? = null
+
+                fun startHorizontalScrollSession(initialDelta: Float = 0f) {
+                    val channel = Channel<Float>(Channel.UNLIMITED)
+                    val velocityDeferred = CompletableDeferred<Float>()
+                    dragChannel = channel
+                    flingVelocityDeferred = velocityDeferred
+                    if (initialDelta != 0f) {
+                        channel.trySend(initialDelta)
+                    }
+                    activeScrollJob = scope.launch {
+                        state.scroll(MutatePriority.UserInput) {
+                            while (isActive) {
+                                val step = channel.receive()
+                                if (step.isNaN()) break
+                                scrollBy(step)
+                            }
+                            val flingVelocity = velocityDeferred.await()
+                            if (flingVelocity != 0f) {
+                                with(flingBehavior) {
+                                    performFling(flingVelocity)
+                                }
+                            }
+                        }
+                    }
+                }
 
                 try {
                     while (true) {
@@ -153,21 +191,26 @@ private fun Modifier.axisLockedHorizontalScroll(
 
                         if (change.isConsumed) break
 
+                        velocityTracker.addPointerInputChange(change)
+
                         if (!change.pressed) {
-                            if (lockedHorizontal) {
+                            val totalDx = change.position.x - startPos.x
+                            val totalDy = change.position.y - startPos.y
+                            val isFastHorizontalFlick = !lockedHorizontal &&
+                                (abs(totalDx) >= touchSlop || abs(totalDy) >= touchSlop) &&
+                                abs(totalDx) > abs(totalDy) * HORIZONTAL_LOCK_BIAS
+
+                            if (lockedHorizontal || isFastHorizontalFlick) {
                                 val velocityX = velocityTracker.calculateVelocity(
                                     Velocity(maxVelocity, maxVelocity)
                                 ).x
+                                if (!lockedHorizontal) {
+                                    startHorizontalScrollSession(-totalDx)
+                                }
+                                flingVelocityDeferred?.complete(-velocityX)
                                 dragChannel?.trySend(Float.NaN)
                                 dragChannel?.close()
                                 dragChannel = null
-                                scope.launch {
-                                    state.scroll(MutatePriority.UserInput) {
-                                        with(flingBehavior) {
-                                            performFling(-velocityX)
-                                        }
-                                    }
-                                }
                             }
                             break
                         }
@@ -179,31 +222,14 @@ private fun Modifier.axisLockedHorizontalScroll(
                             if (abs(totalDx) >= touchSlop || abs(totalDy) >= touchSlop) {
                                 if (abs(totalDx) > abs(totalDy) * HORIZONTAL_LOCK_BIAS) {
                                     lockedHorizontal = true
-                                    velocityTracker.resetTracking()
-                                    velocityTracker.addPosition(change.uptimeMillis, change.position)
                                     change.consume()
-
-                                    val channel = Channel<Float>(Channel.UNLIMITED)
-                                    dragChannel = channel
-                                    scope.launch {
-                                        state.scroll(MutatePriority.UserInput) {
-                                            while (isActive) {
-                                                val step = channel.receive()
-                                                if (step.isNaN()) break
-                                                scrollBy(step)
-                                            }
-                                        }
-                                    }
-                                    if (delta.x != 0f) {
-                                        channel.trySend(-delta.x)
-                                    }
+                                    startHorizontalScrollSession(-delta.x)
                                 } else {
                                     // Vertical or steep diagonal gesture: yield immediately to parent LazyColumn
                                     break
                                 }
                             }
                         } else {
-                            velocityTracker.addPosition(change.uptimeMillis, change.position)
                             change.consume()
                             if (delta.x != 0f) {
                                 dragChannel?.trySend(-delta.x)
@@ -211,6 +237,7 @@ private fun Modifier.axisLockedHorizontalScroll(
                         }
                     }
                 } finally {
+                    flingVelocityDeferred?.complete(0f)
                     dragChannel?.trySend(Float.NaN)
                     dragChannel?.close()
                 }

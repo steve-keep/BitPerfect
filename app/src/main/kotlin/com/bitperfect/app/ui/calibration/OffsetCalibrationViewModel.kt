@@ -3,30 +3,69 @@ package com.bitperfect.app.ui.calibration
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.bitperfect.app.usb.DeviceStateManager
+import com.bitperfect.app.usb.DriveInfo
 import com.bitperfect.app.usb.DriveStatus
+import com.bitperfect.core.models.DiscToc
 import com.bitperfect.core.services.AccurateRipService
 import com.bitperfect.core.services.DriveOffsetRepository
 import com.bitperfect.core.utils.AppLogger
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.isActive
-import kotlin.random.Random
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class OffsetCalibrationViewModel(
     private val accurateRipService: AccurateRipService = AccurateRipService(),
-    private val driveOffsetRepository: DriveOffsetRepository
+    private val driveOffsetRepository: DriveOffsetRepository,
+    private val injectedDriveStatusFlow: StateFlow<DriveStatus>? = null,
+    private val ejectDrive: suspend () -> Boolean = {
+        withContext(Dispatchers.IO) { DeviceStateManager.ejectDrive() }
+    },
+    private val readTrackPcm: suspend (
+        readStartLba: Int,
+        sectorsToRead: Int,
+        onProgress: (Float) -> Unit
+    ) -> CalibrationReadResult = { readStartLba, sectorsToRead, onProgress ->
+        withContext(Dispatchers.IO) {
+            com.bitperfect.app.usb.UsbReadSession.open().use { session ->
+                readCalibrationPcmWithParanoia(
+                    readStartLba = readStartLba,
+                    sectorsToRead = sectorsToRead,
+                    setDriveSpeed = { speed -> session.setSpeed(speed) },
+                    readSectors = { lba, count -> session.readSectors(lba, count) },
+                    isCancelled = { !isActive },
+                    onProgress = onProgress
+                )
+            }
+        }
+    },
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    private val confirmationDelayMs: Long = 2000L
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(OffsetCalibrationUiState())
     val uiState: StateFlow<OffsetCalibrationUiState> = _uiState.asStateFlow()
 
+    private val driveStatusFlow: StateFlow<DriveStatus>
+        get() = injectedDriveStatusFlow ?: DeviceStateManager.driveStatus
+
+    private var lastConnectedDriveInfo: DriveInfo? = null
+    private var activeCheckJob: Job? = null
+    private var activeScanJob: Job? = null
+
     init {
         viewModelScope.launch {
-            DeviceStateManager.driveStatus.collect { driveStatus ->
+            driveStatusFlow.collect { driveStatus ->
+                driveStatus.info?.let { lastConnectedDriveInfo = it }
                 handleDriveStatus(driveStatus)
             }
         }
@@ -42,6 +81,7 @@ class OffsetCalibrationViewModel(
         }
 
         if (driveStatus is DriveStatus.DiscReady) {
+            lastConnectedDriveInfo = driveStatus.info
             val toc = driveStatus.toc
             if (toc == null) {
                 AppLogger.w("OffsetCalibration", "DiscReady but TOC is null")
@@ -50,27 +90,41 @@ class OffsetCalibrationViewModel(
 
             updateStepState(activeStepIndex, CalibrationStepState.CheckingDisc)
 
-            viewModelScope.launch {
+            activeCheckJob?.cancel()
+            activeCheckJob = viewModelScope.launch {
                 var attemptedUrl: String? = null
                 try {
                     attemptedUrl = accurateRipService.getAccurateRipUrl(toc)
-                    val isKeyDisc = accurateRipService.checkIsKeyDisc(toc)
-                    // We don't have discTitle extraction from MusicBrainz here directly without the repo,
-                    // so we pass null or attempt to fetch it if we had MusicBrainzRepository.
-                    // For now, null is acceptable.
+                    val isKeyDisc = withContext(ioDispatcher) {
+                        accurateRipService.checkIsKeyDisc(toc)
+                    }
                     if (isKeyDisc) {
                         updateStepState(activeStepIndex, CalibrationStepState.KeyDiscConfirmed(null))
-                        viewModelScope.launch {
-                            delay(2000)
-                            startScan(activeStepIndex)
-                        }
+                        delay(confirmationDelayMs)
+                        startScan(activeStepIndex)
                     } else {
                         updateStepState(activeStepIndex, CalibrationStepState.NotAKeyDisc(null, attemptedUrl))
+                        autoEjectDisc()
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     updateStepState(activeStepIndex, CalibrationStepState.Error(e.message ?: "Unknown error", attemptedUrl))
                 }
             }
+        }
+    }
+
+    private suspend fun autoEjectDisc() {
+        try {
+            val ejected = ejectDrive()
+            if (!ejected) {
+                AppLogger.w("OffsetCalibration", "Auto-eject command returned false")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AppLogger.w("OffsetCalibration", "Auto-eject failed: ${e.message}")
         }
     }
 
@@ -98,11 +152,14 @@ class OffsetCalibrationViewModel(
 
         updateStepState(stepIndex, CalibrationStepState.Scanning(0f, "Preparing..."))
 
-        viewModelScope.launch {
+        activeScanJob?.cancel()
+        activeScanJob = viewModelScope.launch {
+            var completedSuccessfully = false
             try {
-                val driveStatus = DeviceStateManager.driveStatus.value as? DriveStatus.DiscReady
+                val driveStatus = driveStatusFlow.value as? DriveStatus.DiscReady
                     ?: throw IllegalStateException("Drive not ready")
-                val toc = driveStatus.toc ?: throw IllegalStateException("TOC not available")
+                lastConnectedDriveInfo = driveStatus.info
+                val toc: DiscToc = driveStatus.toc ?: throw IllegalStateException("TOC not available")
 
                 // Prefer Track 2: it has no isFirstTrack exclusion window and its native LBA
                 // is well above 0, giving full ±MAX_OFFSET_SAMPLES headroom in both directions.
@@ -113,7 +170,7 @@ class OffsetCalibrationViewModel(
                 var expectedChecksums: List<com.bitperfect.core.services.AccurateRipTrackMetadata>? = null
                 var allChecksums: List<com.bitperfect.core.services.AccurateRipDiscPressing> = emptyList()
 
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     allChecksums = accurateRipService.getExpectedChecksums(toc)
                     expectedChecksums = allChecksums.mapNotNull { it.tracks[arTrackNumber] }.distinct()
                 }
@@ -128,13 +185,21 @@ class OffsetCalibrationViewModel(
                 }
 
                 if (expectedChecksums.isNullOrEmpty()) {
-                    throw IllegalStateException("No AccurateRip checksums found for track ${resolvedArTrackNumber}")
+                    throw IllegalStateException("No AccurateRip checksums found for track $resolvedArTrackNumber")
                 }
 
                 // Strip placeholder entries (checksum=0, confidence=0) that AccurateRip inserts for
                 // unverified submissions. Matching against these produces false positives because the
                 // inter-track gap before the scan window is silence, which also checksums to 0x00000000.
-                val validChecksums = expectedChecksums!!.filter { it.crcV1 != 0L && it.confidence > 0 }
+                val validV1Checksums = expectedChecksums!!.filter { it.crcV1 != 0L && it.confidence > 0 }
+                val validV2OnlyChecksums = if (validV1Checksums.isEmpty()) {
+                    expectedChecksums!!.filter { (it.crcV2 ?: 0L) != 0L && it.confidence > 0 }
+                } else {
+                    emptyList()
+                }
+                val useV2Fallback = validV1Checksums.isEmpty() && validV2OnlyChecksums.isNotEmpty()
+                val validChecksums = if (useV2Fallback) validV2OnlyChecksums else validV1Checksums
+
                 if (validChecksums.isEmpty()) {
                     throw IllegalStateException(
                         "No valid AccurateRip checksums for track $resolvedArTrackNumber " +
@@ -146,7 +211,6 @@ class OffsetCalibrationViewModel(
                 val resolvedNextLba = if (resolvedTrackIndex + 1 < toc.tracks.size)
                     toc.tracks[resolvedTrackIndex + 1].lba else toc.effectiveAudioLeadOutLba
                 val totalSectors = resolvedNextLba - resolvedTrack.lba
-                val totalSamples = totalSectors.toLong() * 588L
                 val nativeTrackStart = resolvedTrack.lba   // normalised LBA (pregap-adjusted, 150-based)
 
                 val MAX_OFFSET_SAMPLES  = 3000
@@ -163,72 +227,50 @@ class OffsetCalibrationViewModel(
                 // On a 150-based drive pregapOffset=0 (no-op). On a 0-based drive pregapOffset=150.
                 val readStartLba = normalisedReadStart - toc.pregapOffset
 
-                val rawBuffer = java.io.ByteArrayOutputStream(sectorsToRead * 2352)
-                var sectorsRead = 0
-                val chunkSize = 8
-
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    com.bitperfect.app.usb.UsbReadSession.open().use { session ->
-                        while (sectorsRead < sectorsToRead) {
-                            val chunk   = minOf(chunkSize, sectorsToRead - sectorsRead)
-                            val pcmData = session.readSectors(readStartLba + sectorsRead, chunk)
-                                ?: throw java.io.IOException("Failed to read audio data")
-                            rawBuffer.write(pcmData)
-                            sectorsRead += (pcmData.size / 2352)
-                            updateStepState(stepIndex, CalibrationStepState.Scanning(
-                                sectorsRead.toFloat() / sectorsToRead, "Reading audio data..."))
-                        }
-                    }
+                val readResult = readTrackPcm(readStartLba, sectorsToRead) { fraction ->
+                    updateStepState(
+                        stepIndex,
+                        CalibrationStepState.Scanning(fraction, "Reading audio data...")
+                    )
                 }
 
-                val fullPcm = rawBuffer.toByteArray()
-                val verifier = com.bitperfect.core.services.AccurateRipVerifier()
-
-                val sampledChecksums = mutableListOf<String>()
-                val matchingOffsets = mutableSetOf<Int>()
-
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                    val trackBuffer = ByteArray(totalSectors * 2352)
-                    var lastUpdate = System.currentTimeMillis()
-
-                    for (offset in -MAX_OFFSET_SAMPLES..MAX_OFFSET_SAMPLES) {
-                        if (!isActive) break
-
-                        val requiredPreSectors = (-offset + 587) / 588
-                        if (offset < 0 && requiredPreSectors > actualPreSectors) continue
-
-                        val now = System.currentTimeMillis()
-                        if (now - lastUpdate > 100) {
-                            updateStepState(stepIndex, CalibrationStepState.Scanning(
-                                (offset + MAX_OFFSET_SAMPLES) / (2f * MAX_OFFSET_SAMPLES),
-                                "Verifying offset $offset..."))
-                            lastUpdate = now
-                        }
-
-                        val startByte = actualPreSectors * 2352 + offset * 4
-                        if (startByte < 0 || startByte + trackBuffer.size > fullPcm.size) continue
-
-                        System.arraycopy(fullPcm, startByte, trackBuffer, 0, trackBuffer.size)
-
-                        val result = verifier.computeChecksumChunk(
-                            pcmData        = trackBuffer,
-                            samplePosition = 1L,
-                            totalSamples   = totalSamples,
-                            isFirstTrack   = (resolvedTrackIndex == 0),
-                            isLastTrack    = (resolvedTrackIndex == toc.tracks.size - 1)
+                val scanResult = withContext(defaultDispatcher) {
+                    if (useV2Fallback) {
+                        val expectedV2 = validChecksums.mapNotNull { it.crcV2 }.toSet()
+                        scanAccurateRipV2Offsets(
+                            fullPcm = readResult.pcm,
+                            totalSectors = totalSectors,
+                            actualPreSectors = actualPreSectors,
+                            expectedV2Checksums = expectedV2,
+                            isFirstTrack = (resolvedTrackIndex == 0),
+                            isLastTrack = (resolvedTrackIndex == toc.tracks.size - 1),
+                            maxOffsetSamples = MAX_OFFSET_SAMPLES,
+                            isActive = { isActive },
+                            onProgress = { offset, fraction ->
+                                updateStepState(
+                                    stepIndex,
+                                    CalibrationStepState.Scanning(fraction, "Verifying offset $offset...")
+                                )
+                            }
                         )
-                        val checksum = verifier.finaliseChecksum(result.partialChecksum)
-
-                        // Sample every 100 offsets for debug
-                        if (offset % 100 == 0) {
-                            val sign = if (offset >= 0) "+" else ""
-                            sampledChecksums.add("offset $sign$offset → 0x${checksum.toString(16).uppercase().padStart(8, '0')}")
-                        }
-
-                        // Collect ALL offsets that match ANY valid AR entry — do NOT break early
-                        if (validChecksums.any { it.crcV1 == checksum }) {
-                            matchingOffsets.add(offset)
-                        }
+                    } else {
+                        val expectedV1 = validChecksums.map { it.crcV1 }.toSet()
+                        scanAccurateRipV1Offsets(
+                            fullPcm = readResult.pcm,
+                            totalSectors = totalSectors,
+                            actualPreSectors = actualPreSectors,
+                            expectedV1Checksums = expectedV1,
+                            isFirstTrack = (resolvedTrackIndex == 0),
+                            isLastTrack = (resolvedTrackIndex == toc.tracks.size - 1),
+                            maxOffsetSamples = MAX_OFFSET_SAMPLES,
+                            isActive = { isActive },
+                            onProgress = { offset, fraction ->
+                                updateStepState(
+                                    stepIndex,
+                                    CalibrationStepState.Scanning(fraction, "Verifying offset $offset...")
+                                )
+                            }
+                        )
                     }
                 }
 
@@ -246,34 +288,42 @@ class OffsetCalibrationViewModel(
                     totalSectors         = totalSectors,
                     expectedChecksums    = buildList {
                         addAll(validChecksums.map {
-                            "0x${it.crcV1.toString(16).uppercase().padStart(8, '0')} (conf ${it.confidence})"
+                            val crc = if (useV2Fallback) (it.crcV2 ?: 0L) else it.crcV1
+                            val v2Tag = if (useV2Fallback) " [V2]" else ""
+                            "0x${crc.toString(16).uppercase().padStart(8, '0')}$v2Tag (conf ${it.confidence})"
                         })
                         val filteredCount = expectedChecksums!!.size - validChecksums.size
                         if (filteredCount > 0) add("[$filteredCount zero-confidence placeholder(s) filtered]")
                     },
-                    sampledComputedChecksums = sampledChecksums
+                    sampledComputedChecksums = scanResult.sampledChecksums,
+                    overlapVerifications = readResult.overlapVerifications,
+                    overlapFailures      = readResult.overlapFailures,
+                    speedReducedTo2x     = readResult.speedReducedTo2x
                 )
 
                 appendStepReport(CalibrationStepReport(
                     stepNumber      = stepIndex + 1,
                     discId          = discIdUrl,
-                    matchingOffsets = matchingOffsets,
+                    matchingOffsets = scanResult.matchingOffsets,
                     debugInfo       = stepDebugInfo
                 ))
 
                 // Record this step's candidate set and transition to Success regardless of
                 // whether matchingOffsets is empty — the intersection decides the final result.
                 _uiState.update { current ->
-                    current.copy(candidateSets = current.candidateSets + listOf(matchingOffsets))
+                    current.copy(candidateSets = current.candidateSets + listOf(scanResult.matchingOffsets))
                 }
                 updateStepState(stepIndex, CalibrationStepState.Success)
+                completedSuccessfully = true
 
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                com.bitperfect.core.utils.AppLogger.e("OffsetCalibration", "Calibration error", e)
+                AppLogger.e("OffsetCalibration", "Calibration error", e)
 
                 val discIdUrl = try {
                     accurateRipService.getAccurateRipUrl(
-                        (DeviceStateManager.driveStatus.value as? DriveStatus.DiscReady)?.toc
+                        (driveStatusFlow.value as? DriveStatus.DiscReady)?.toc
                             ?: throw IllegalStateException("TOC unavailable")
                     )
                 } catch (ex: Exception) { "Unknown" }
@@ -287,18 +337,21 @@ class OffsetCalibrationViewModel(
             }
 
             checkCalibrationComplete()
+            if (completedSuccessfully) {
+                autoEjectDisc()
+            }
         }
     }
 
     fun saveOffset(offset: Int) {
-        val driveStatus = DeviceStateManager.driveStatus.value
-        if (driveStatus !is DriveStatus.DiscReady) {
+        val driveInfo = driveStatusFlow.value.info ?: lastConnectedDriveInfo
+        if (driveInfo == null) {
             _uiState.update { it.copy(saveState = SaveState.Error("Drive disconnected")) }
             return
         }
 
-        val vendorId = driveStatus.info.vendor
-        val productId = driveStatus.info.model
+        val vendorId = driveInfo.vendor
+        val productId = driveInfo.model
 
         _uiState.update { it.copy(saveState = SaveState.Saving) }
         viewModelScope.launch {
@@ -320,6 +373,10 @@ class OffsetCalibrationViewModel(
     }
 
     fun resetStep(index: Int) {
+        if (index == _uiState.value.activeStepIndex) {
+            activeCheckJob?.cancel()
+            activeScanJob?.cancel()
+        }
         _uiState.update { current ->
             val newSets = current.candidateSets.toMutableList()
             if (index < newSets.size) newSets.removeAt(index)

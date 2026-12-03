@@ -323,6 +323,9 @@ fun CalibrationStepContent(
                                     DebugRow("actualPreSectors", "${info.actualPreSectors}")
                                     DebugRow("sectorsToRead",    "${info.sectorsToRead}")
                                     DebugRow("totalSectors",     "${info.totalSectors}")
+                                    DebugRow("overlapVerifications", "${info.overlapVerifications}")
+                                    DebugRow("overlapFailures", "${info.overlapFailures}")
+                                    DebugRow("speedReducedTo2x", "${info.speedReducedTo2x}")
                                 }
                                 DebugSection("Expected AR Checksums (${info.expectedChecksums.size})") {
                                     info.expectedChecksums.forEach { DebugRow("", it) }
@@ -436,6 +439,9 @@ private fun SessionDebugSheet(
                         DebugRow("actualPreSectors",     "${info.actualPreSectors}")
                         DebugRow("sectorsToRead",        "${info.sectorsToRead}")
                         DebugRow("totalSectors",         "${info.totalSectors}")
+                        DebugRow("overlapVerifications", "${info.overlapVerifications}")
+                        DebugRow("overlapFailures",      "${info.overlapFailures}")
+                        DebugRow("speedReducedTo2x",     "${info.speedReducedTo2x}")
 
                         if (info.expectedChecksums.isNotEmpty()) {
                             Spacer(modifier = Modifier.height(4.dp))

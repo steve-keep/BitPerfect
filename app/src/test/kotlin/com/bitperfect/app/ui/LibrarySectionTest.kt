@@ -166,4 +166,95 @@ class LibrarySectionTest {
             .performScrollToNode(hasText(lastArtist.name))
         composeTestRule.onNodeWithText(lastArtist.name).assertIsDisplayed()
     }
+
+    @Test
+    fun verifyHorizontalRowHasInertiaAfterRelease() = runTest {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val settingsManager = com.bitperfect.core.utils.SettingsManager(application)
+        settingsManager.outputFolderUri = null
+
+        val fakeFactory = object : com.bitperfect.app.player.PlayerRepository.MediaControllerFactory {
+            override fun build(context: android.content.Context, token: androidx.media3.session.SessionToken) =
+                com.google.common.util.concurrent.Futures.immediateFuture(
+                    org.mockito.Mockito.mock(androidx.media3.session.MediaController::class.java)
+                )
+        }
+        val playerRepo = com.bitperfect.app.player.PlayerRepository(application, fakeFactory)
+        val viewModel = AppViewModel(
+            application = application,
+            playerRepository = playerRepo,
+            outputRepository = fakeOutputRepository(application, playerRepo),
+            ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+            enablePreviewSampleLibrary = true
+        )
+
+        composeTestRule.setContent {
+            LibrarySection(viewModel = viewModel)
+        }
+
+        composeTestRule.mainClock.advanceTimeBy(1000)
+        composeTestRule.waitForIdle()
+
+        val rowNode = composeTestRule.onNode(hasTestTag("recently_played_row")).fetchSemanticsNode()
+        val rowWidth = rowNode.size.width.toFloat()
+        val rowMidY = rowNode.size.height * 0.5f
+
+        val secondRecentTitle = when (val item = viewModel.recentlyPlayedAlbums.value[1]) {
+            is com.bitperfect.app.library.RecentlyPlayedItem.AlbumItem -> item.album.title
+            is com.bitperfect.app.library.RecentlyPlayedItem.ArtistGroupItem -> item.artistName
+        }
+
+        composeTestRule.mainClock.autoAdvance = false
+        try {
+            composeTestRule.onNode(hasTestTag("recently_played_row"))
+                .performTouchInput {
+                    down(Offset(rowWidth * 0.85f, rowMidY))
+                    advanceEventTime(16L)
+                    moveTo(Offset(rowWidth * 0.65f, rowMidY))
+                    advanceEventTime(16L)
+                    moveTo(Offset(rowWidth * 0.45f, rowMidY))
+                    advanceEventTime(16L)
+                    moveTo(Offset(rowWidth * 0.25f, rowMidY))
+                    advanceEventTime(16L)
+                    moveTo(Offset(rowWidth * 0.10f, rowMidY))
+                    up()
+                }
+            composeTestRule.mainClock.advanceTimeByFrame()
+
+            val leftAtRelease = runCatching {
+                composeTestRule.onNodeWithText(secondRecentTitle).fetchSemanticsNode().positionInRoot.x
+            }.getOrNull()
+
+            // Advance clock with no finger contact to allow fling inertia to coast further
+            repeat(25) {
+                composeTestRule.mainClock.advanceTimeByFrame()
+            }
+
+            val leftAfterCoast = runCatching {
+                composeTestRule.onNodeWithText(secondRecentTitle).fetchSemanticsNode().positionInRoot.x
+            }.getOrNull()
+
+            val scrolledFurther = if (leftAtRelease != null && leftAfterCoast != null) {
+                leftAfterCoast < leftAtRelease - 20f
+            } else {
+                // Scrolled completely past secondRecentTitle into later items
+                viewModel.recentlyPlayedAlbums.value.drop(3).any { item ->
+                    val label = when (item) {
+                        is com.bitperfect.app.library.RecentlyPlayedItem.AlbumItem -> item.album.title
+                        is com.bitperfect.app.library.RecentlyPlayedItem.ArtistGroupItem -> item.artistName
+                    }
+                    runCatching {
+                        composeTestRule.onNodeWithText(label).assertIsDisplayed()
+                        true
+                    }.getOrDefault(false)
+                }
+            }
+            org.junit.Assert.assertTrue(
+                "Expected horizontal album row to continue scrolling with inertia after finger lift (atRelease=$leftAtRelease, afterCoast=$leftAfterCoast)",
+                scrolledFurther
+            )
+        } finally {
+            composeTestRule.mainClock.autoAdvance = true
+        }
+    }
 }

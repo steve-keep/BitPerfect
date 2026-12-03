@@ -56,6 +56,9 @@ class UsbDriveDetector(
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val connectionLock = Mutex()
+    private val pollTransferMutex = Mutex()
+    @Volatile
+    private var pollingPaused = false
     @Volatile
     private var interrogateJob: Job? = null
     @Volatile
@@ -633,11 +636,22 @@ class UsbDriveDetector(
     }
 
     fun pausePolling() {
+        pollingPaused = true
         pollingJob?.cancel()
         pollingJob = null
+        // On background threads (e.g. UsbReadSession.open on Dispatchers.IO), wait briefly for any
+        // in-flight TUR/READ TOC USB BOT exchange to finish its CSW before issuing session commands.
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            kotlinx.coroutines.runBlocking {
+                kotlinx.coroutines.withTimeoutOrNull(3000L) {
+                    pollTransferMutex.withLock {}
+                }
+            }
+        }
     }
 
     fun resumePolling() {
+        pollingPaused = false
         val currentStatus = _driveStatus.value
         val info = currentStatus.info ?: return
         // Only restart if we have a connected drive
@@ -657,17 +671,19 @@ class UsbDriveDetector(
     }
 
     private fun startPollingLoop(info: DriveInfo) {
+        pollingPaused = false
         pollingJob?.cancel()
         pollingJob = scope.launch {
             try {
                 var consecutiveTransferFailures = 0
-                while (isActive) {
+                while (isActive && !pollingPaused) {
                     val pollInterval = when (_driveStatus.value) {
                         is DriveStatus.SpinningUp    -> 500L
                         is DriveStatus.DetectingDisc -> 250L
                         else                         -> 2000L
                     }
                     delay(pollInterval)
+                    if (!isActive || pollingPaused) break
 
                     val currentTransport = transport
                     val currentOutEndpoint = outEndpoint
@@ -680,8 +696,11 @@ class UsbDriveDetector(
                         break
                     }
 
-                    val cbwTag = currentTransport.nextTag()
-                    val turResult = executeSingleTestUnitReady(currentTransport, currentOutEndpoint, currentInEndpoint, cbwTag)
+                    val turResult = pollTransferMutex.withLock {
+                        if (!isActive || pollingPaused) return@withLock null
+                        val cbwTag = currentTransport.nextTag()
+                        executeSingleTestUnitReady(currentTransport, currentOutEndpoint, currentInEndpoint, cbwTag)
+                    } ?: break
 
                     if (turResult == TurResult.TRANSFER_ERROR) {
                         consecutiveTransferFailures++
@@ -870,9 +889,12 @@ class UsbDriveDetector(
         val tocCommand = ReadTocCommand(transport, outEndpoint, inEndpoint)
         var tocResult: Pair<com.bitperfect.core.models.DiscToc, ByteArray>? = null
         for (attempt in 1..3) {
-            tocResult = tocCommand.execute()
+            if (pollingPaused) break
+            tocResult = pollTransferMutex.withLock {
+                if (pollingPaused) null else tocCommand.execute()
+            }
             if (tocResult != null) break
-            if (attempt < 3) {
+            if (attempt < 3 && !pollingPaused) {
                 delay(500)
             }
         }

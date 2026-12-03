@@ -18,7 +18,8 @@ import java.io.Closeable
  * ```
  */
 class UsbReadSession private constructor(
-    private val readCmd: ReadCdCommand
+    private val readCmd: ReadCdCommand,
+    private val speedCmd: SetCdSpeedCommand? = null
 ) : Closeable {
 
     /**
@@ -33,6 +34,11 @@ class UsbReadSession private constructor(
         lba = lba,
         sectorCount = sectorCount
     )
+
+    /**
+     * Requests a target read speed from the drive (4x initial, 2x fallback on persistent jitter).
+     */
+    fun setSpeed(speed: DriveSpeed): Boolean = speedCmd?.execute(speed) ?: false
 
     /** Resumes the background polling loop. Always called, even on exception. */
     override fun close() {
@@ -62,7 +68,10 @@ class UsbReadSession private constructor(
 
             DeviceStateManager.pausePolling()
             AppLogger.d(TAG, "Session opened, polling paused")
-            return UsbReadSession(ReadCdCommand(transport, outEndpoint, inEndpoint))
+            return UsbReadSession(
+                readCmd = ReadCdCommand(transport, outEndpoint, inEndpoint),
+                speedCmd = SetCdSpeedCommand(transport, outEndpoint, inEndpoint)
+            )
         }
     }
 }

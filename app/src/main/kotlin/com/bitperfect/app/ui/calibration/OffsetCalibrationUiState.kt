@@ -11,7 +11,10 @@ data class CalibrationDebugInfo(
     val sectorsToRead: Int,
     val totalSectors: Int,
     val expectedChecksums: List<String>,
-    val sampledComputedChecksums: List<String>
+    val sampledComputedChecksums: List<String>,
+    val overlapVerifications: Int = 0,
+    val overlapFailures: Int = 0,
+    val speedReducedTo2x: Boolean = false
 ) {
     fun toShareableText(): String {
         return """
@@ -29,6 +32,9 @@ data class CalibrationDebugInfo(
             actualPreSectors: $actualPreSectors
             sectorsToRead: $sectorsToRead
             totalSectors: $totalSectors
+            overlapVerifications: $overlapVerifications
+            overlapFailures: $overlapFailures
+            speedReducedTo2x: $speedReducedTo2x
 
             Expected AR Checksums (${expectedChecksums.size})
 ${expectedChecksums.joinToString("\n") { "            $it" }}
@@ -61,6 +67,9 @@ data class CalibrationStepReport(
             appendLine("  actualPreSectors:     ${debugInfo.actualPreSectors}")
             appendLine("  sectorsToRead:        ${debugInfo.sectorsToRead}")
             appendLine("  totalSectors:         ${debugInfo.totalSectors}")
+            appendLine("  overlapVerifications: ${debugInfo.overlapVerifications}")
+            appendLine("  overlapFailures:      ${debugInfo.overlapFailures}")
+            appendLine("  speedReducedTo2x:     ${debugInfo.speedReducedTo2x}")
             appendLine("  Expected AR Checksums (${debugInfo.expectedChecksums.size}):")
             debugInfo.expectedChecksums.forEach { appendLine("    $it") }
             appendLine("  Computed Checksums (sampled every 100 offsets):")

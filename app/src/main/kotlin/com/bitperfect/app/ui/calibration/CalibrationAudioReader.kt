@@ -1,0 +1,407 @@
+package com.bitperfect.app.ui.calibration
+
+import com.bitperfect.app.ripping.paranoia.MultiPassComparator
+import com.bitperfect.app.ripping.paranoia.OverlapVerifier
+import com.bitperfect.app.ripping.paranoia.RereadEngine
+import com.bitperfect.app.ripping.paranoia.RereadExecutionResult
+import com.bitperfect.app.ripping.paranoia.VerifiedChunk
+import com.bitperfect.app.ripping.paranoia.strategy.FullChunkRecoveryStrategy
+import com.bitperfect.app.ripping.paranoia.strategy.RecoveryContext
+import com.bitperfect.app.usb.DriveSpeed
+import com.bitperfect.core.utils.AppLogger
+import kotlinx.coroutines.CancellationException
+import java.io.IOException
+
+internal const val CALIBRATION_SECTOR_BYTES = 2352
+internal const val CALIBRATION_SAMPLES_PER_SECTOR = 588
+internal const val CALIBRATION_CHUNK_SIZE_SECTORS = 16
+internal const val CALIBRATION_OVERLAP_SIZE_SECTORS = 6
+
+data class CalibrationReadResult(
+    val pcm: ByteArray,
+    val overlapVerifications: Int,
+    val overlapFailures: Int,
+    val speedReducedTo2x: Boolean
+)
+
+internal data class CalibrationOffsetScanResult(
+    val matchingOffsets: Set<Int>,
+    val sampledChecksums: List<String>
+)
+
+/**
+ * Reads a contiguous window of raw CDDA audio sectors using paranoia overlap verification,
+ * full-chunk multi-pass reread recovery, and speed control so transient drive jitter or
+ * chunk-boundary slips cannot silently corrupt any part of the calibration buffer.
+ */
+internal suspend fun readCalibrationPcmWithParanoia(
+    readStartLba: Int,
+    sectorsToRead: Int,
+    chunkSize: Int = CALIBRATION_CHUNK_SIZE_SECTORS,
+    overlapSize: Int = CALIBRATION_OVERLAP_SIZE_SECTORS,
+    initialSpeed: DriveSpeed = DriveSpeed.SPEED_4X,
+    setDriveSpeed: (DriveSpeed) -> Boolean = { true },
+    readSectors: (lba: Int, sectorCount: Int) -> ByteArray?,
+    isCancelled: () -> Boolean = { false },
+    onProgress: (Float) -> Unit = {}
+): CalibrationReadResult {
+    require(sectorsToRead >= 0) { "sectorsToRead must be non-negative" }
+    require(chunkSize > overlapSize) { "chunkSize must exceed overlapSize" }
+
+    val fullPcm = ByteArray(sectorsToRead * CALIBRATION_SECTOR_BYTES)
+    if (sectorsToRead == 0) {
+        return CalibrationReadResult(fullPcm, 0, 0, false)
+    }
+
+    // Never issue SCSI READ CD at physical LBA <= 0 (e.g. Track 1 fallback on a 0-based drive);
+    // pad leading LBA <= 0 headroom with digital silence just like RipManager.
+    val silenceSectors = if (readStartLba < 1) minOf(1 - readStartLba, sectorsToRead) else 0
+    val physicalStartLba = readStartLba + silenceSectors
+    val physicalSectorsToRead = sectorsToRead - silenceSectors
+    var writeOffsetBytes = silenceSectors * CALIBRATION_SECTOR_BYTES
+
+    var currentSpeed = initialSpeed
+    val initialSpeedOk = setDriveSpeed(currentSpeed)
+    AppLogger.i("OffsetCalibration", "Calibration drive speed set to ${currentSpeed.name}: success=$initialSpeedOk")
+
+    if (physicalSectorsToRead == 0) {
+        onProgress(1f)
+        return CalibrationReadResult(fullPcm, 0, 0, false)
+    }
+
+    val overlapVerifier = OverlapVerifier(overlapSizeSectors = overlapSize)
+    val rereadEngine = RereadEngine(verifier = overlapVerifier, maxRereads = 6)
+    val multiPassComparator = MultiPassComparator()
+    val fullChunkStrategy = FullChunkRecoveryStrategy()
+
+    var sectorsRead = 0
+    var pendingChunk: VerifiedChunk? = null
+    var lastProgressMs = 0L
+    var overlapVerifications = 0
+    var overlapFailures = 0
+    var speedReducedTo2x = false
+
+    while (sectorsRead < physicalSectorsToRead && !isCancelled()) {
+        val sectorsToRequest = minOf(chunkSize, physicalSectorsToRead - sectorsRead)
+        val currentLba = physicalStartLba + sectorsRead
+        val pcmData = readSectors(currentLba, sectorsToRequest)
+            ?: throw IOException("Failed to read audio data at LBA $currentLba")
+
+        val sectorsActuallyRead = pcmData.size / CALIBRATION_SECTOR_BYTES
+        if (sectorsActuallyRead < sectorsToRequest || pcmData.size % CALIBRATION_SECTOR_BYTES != 0) {
+            throw IOException("Short or invalid read at LBA $currentLba: got ${pcmData.size} bytes for $sectorsToRequest sectors")
+        }
+
+        var currentChunk = VerifiedChunk(
+            startLba = currentLba,
+            endLba = currentLba + sectorsActuallyRead,
+            pcm = pcmData,
+            overlapHead = overlapVerifier.extractOverlapHead(pcmData),
+            overlapTail = overlapVerifier.extractOverlapTail(pcmData),
+            rereadCount = 0
+        )
+
+        if (pendingChunk != null) {
+            val pChunk = pendingChunk!!
+            val match = overlapVerifier.verifyOverlap(pChunk.overlapTail, currentChunk.overlapHead)
+            overlapVerifications++
+
+            if (!match) {
+                overlapFailures++
+                AppLogger.w(
+                    "OffsetCalibration",
+                    "overlap_mismatch lba=${currentChunk.startLba} overlapStartLba=${pChunk.endLba - overlapSize}"
+                )
+
+                val candidateOverlaps = mutableListOf(currentChunk.overlapHead)
+                val readChunkLambda: suspend (Int, Int) -> VerifiedChunk? = { lba, count ->
+                    val rereadPcm = readSectors(lba, count)
+                    if (rereadPcm != null && rereadPcm.size == count * CALIBRATION_SECTOR_BYTES) {
+                        VerifiedChunk(
+                            startLba = lba,
+                            endLba = lba + count,
+                            pcm = rereadPcm,
+                            overlapHead = overlapVerifier.extractOverlapHead(rereadPcm),
+                            overlapTail = overlapVerifier.extractOverlapTail(rereadPcm),
+                            rereadCount = 0
+                        )
+                    } else {
+                        null
+                    }
+                }
+
+                var recoveryResult = rereadEngine.executeAttempts(
+                    context = RecoveryContext(
+                        trackNumber = 0,
+                        chunkStartLba = currentChunk.startLba,
+                        chunkEndLba = currentChunk.endLba,
+                        rereadAttempt = 0,
+                        candidateHistory = multiPassComparator.analyze(candidateOverlaps),
+                        driftEvent = null,
+                        previousConfidence = com.bitperfect.app.ripping.paranoia.RipConfidence.HIGH
+                    ),
+                    strategy = fullChunkStrategy,
+                    previousVerifiedChunk = pChunk,
+                    failedChunk = currentChunk,
+                    candidateOverlaps = candidateOverlaps,
+                    readChunk = readChunkLambda
+                )
+
+                if (recoveryResult is RereadExecutionResult.Failed && currentSpeed != DriveSpeed.SPEED_2X) {
+                    val ok = setDriveSpeed(DriveSpeed.SPEED_2X)
+                    AppLogger.w(
+                        "OffsetCalibration",
+                        "Persistent overlap mismatch at lba=${currentChunk.startLba}; reduced speed to 2x (success=$ok)"
+                    )
+                    currentSpeed = DriveSpeed.SPEED_2X
+                    speedReducedTo2x = true
+
+                    recoveryResult = rereadEngine.executeAttempts(
+                        context = RecoveryContext(
+                            trackNumber = 0,
+                            chunkStartLba = currentChunk.startLba,
+                            chunkEndLba = currentChunk.endLba,
+                            rereadAttempt = 0,
+                            candidateHistory = multiPassComparator.analyze(candidateOverlaps),
+                            driftEvent = null,
+                            previousConfidence = com.bitperfect.app.ripping.paranoia.RipConfidence.MEDIUM
+                        ),
+                        strategy = fullChunkStrategy,
+                        previousVerifiedChunk = pChunk,
+                        failedChunk = recoveryResult.chunk,
+                        candidateOverlaps = candidateOverlaps,
+                        readChunk = readChunkLambda
+                    )
+                }
+
+                currentChunk = when (recoveryResult) {
+                    is RereadExecutionResult.Recovered -> recoveryResult.chunk
+                    is RereadExecutionResult.Failed -> recoveryResult.chunk
+                }
+            }
+
+            val committed = overlapVerifier.commitVerifiedAudio(pChunk, isFinal = false)
+            if (committed.isNotEmpty()) {
+                val copyLen = minOf(committed.size, fullPcm.size - writeOffsetBytes)
+                System.arraycopy(committed, 0, fullPcm, writeOffsetBytes, copyLen)
+                writeOffsetBytes += copyLen
+            }
+        }
+
+        pendingChunk = currentChunk
+
+        val chunkSectors = currentChunk.pcm.size / CALIBRATION_SECTOR_BYTES
+        val dynamicAdvance = maxOf(0, chunkSectors - overlapSize)
+        val reachedEnd = (currentChunk.endLba - physicalStartLba) >= physicalSectorsToRead
+        val isFinalChunk = reachedEnd ||
+            (sectorsRead + dynamicAdvance) >= physicalSectorsToRead ||
+            dynamicAdvance == 0
+
+        if (isFinalChunk) {
+            val finalCommitted = overlapVerifier.commitVerifiedAudio(pendingChunk!!, isFinal = true)
+            if (finalCommitted.isNotEmpty()) {
+                val copyLen = minOf(finalCommitted.size, fullPcm.size - writeOffsetBytes)
+                System.arraycopy(finalCommitted, 0, fullPcm, writeOffsetBytes, copyLen)
+                writeOffsetBytes += copyLen
+            }
+            pendingChunk = null
+            sectorsRead += sectorsActuallyRead
+        } else {
+            sectorsRead += dynamicAdvance
+        }
+
+        val now = System.currentTimeMillis()
+        if (now - lastProgressMs >= 100L || sectorsRead >= physicalSectorsToRead) {
+            lastProgressMs = now
+            onProgress(((sectorsRead + silenceSectors).toFloat() / sectorsToRead.toFloat()).coerceIn(0f, 1f))
+        }
+    }
+
+    if (isCancelled()) {
+        throw CancellationException("Calibration read cancelled")
+    }
+
+    if (writeOffsetBytes != fullPcm.size) {
+        throw IOException("Incomplete calibration read: got $writeOffsetBytes of ${fullPcm.size} bytes")
+    }
+
+    return CalibrationReadResult(
+        pcm = fullPcm,
+        overlapVerifications = overlapVerifications,
+        overlapFailures = overlapFailures,
+        speedReducedTo2x = speedReducedTo2x
+    )
+}
+
+/**
+ * Exact O(N + R) sliding-window AccurateRip v1 checksum scan across
+ * `[-maxOffsetSamples .. +maxOffsetSamples]` without per-offset array copies.
+ *
+ * Produces the bit-exact checksum that [com.bitperfect.core.services.AccurateRipVerifier]
+ * computes for every valid offset.
+ */
+internal fun scanAccurateRipV1Offsets(
+    fullPcm: ByteArray,
+    totalSectors: Int,
+    actualPreSectors: Int,
+    expectedV1Checksums: Set<Long>,
+    isFirstTrack: Boolean,
+    isLastTrack: Boolean,
+    maxOffsetSamples: Int = 3000,
+    isActive: () -> Boolean = { true },
+    onProgress: (offset: Int, fraction: Float) -> Unit = { _, _ -> }
+): CalibrationOffsetScanResult {
+    val totalSamples = totalSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR.toLong()
+    val totalBufferSamples = (fullPcm.size / 4).toLong()
+    val skipStart = if (isFirstTrack) 2940L else 0L
+    val skipEnd = if (isLastTrack) 2940L else 0L
+    val a = skipStart + 1L
+    val b = totalSamples - skipEnd
+
+    val matchingOffsets = mutableSetOf<Int>()
+    val sampledChecksums = mutableListOf<String>()
+
+    var initialized = false
+    var prevStartSample = -1L
+    var c = 0u
+    var w = 0u
+    var lastUpdateMs = System.currentTimeMillis()
+
+    for (offset in -maxOffsetSamples..maxOffsetSamples) {
+        if (!isActive()) break
+
+        val requiredPreSectors = (-offset + 587) / 588
+        if (offset < 0 && requiredPreSectors > actualPreSectors) continue
+
+        val startSample = actualPreSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR.toLong() + offset.toLong()
+        if (startSample < 0L || startSample + totalSamples > totalBufferSamples) continue
+
+        val now = System.currentTimeMillis()
+        if (now - lastUpdateMs > 100L) {
+            onProgress(offset, (offset + maxOffsetSamples) / (2f * maxOffsetSamples))
+            lastUpdateMs = now
+        }
+
+        val checksum: Long = if (b < a) {
+            0L
+        } else if (!initialized || prevStartSample + 1L != startSample) {
+            var newC = 0u
+            var newW = 0u
+            var p = a
+            while (p <= b) {
+                val sampleIdx = (startSample + p - 1L).toInt()
+                val sVal = readUInt32LE(fullPcm, sampleIdx)
+                newC += p.toUInt() * sVal
+                newW += sVal
+                p++
+            }
+            c = newC
+            w = newW
+            initialized = true
+            c.toLong() and 0xFFFFFFFFL
+        } else {
+            val sOut = readUInt32LE(fullPcm, (prevStartSample + a - 1L).toInt())
+            val sIn = readUInt32LE(fullPcm, (prevStartSample + b).toInt())
+            c = c - w - ((a - 1L).toUInt() * sOut) + (b.toUInt() * sIn)
+            w = w - sOut + sIn
+            c.toLong() and 0xFFFFFFFFL
+        }
+
+        prevStartSample = startSample
+
+        if (offset % 100 == 0) {
+            val sign = if (offset >= 0) "+" else ""
+            sampledChecksums.add("offset $sign$offset → 0x${checksum.toString(16).uppercase().padStart(8, '0')}")
+        }
+
+        if (checksum in expectedV1Checksums) {
+            matchingOffsets.add(offset)
+        }
+    }
+
+    return CalibrationOffsetScanResult(
+        matchingOffsets = matchingOffsets,
+        sampledChecksums = sampledChecksums
+    )
+}
+
+/**
+ * Fallback zero-copy AccurateRip v2 offset scanner used only when all database entries for
+ * the selected track have `crcV1 == 0` and valid non-zero `crcV2`.
+ */
+internal fun scanAccurateRipV2Offsets(
+    fullPcm: ByteArray,
+    totalSectors: Int,
+    actualPreSectors: Int,
+    expectedV2Checksums: Set<Long>,
+    isFirstTrack: Boolean,
+    isLastTrack: Boolean,
+    maxOffsetSamples: Int = 3000,
+    isActive: () -> Boolean = { true },
+    onProgress: (offset: Int, fraction: Float) -> Unit = { _, _ -> }
+): CalibrationOffsetScanResult {
+    val totalSamples = totalSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR.toLong()
+    val totalBufferSamples = (fullPcm.size / 4).toLong()
+    val skipStart = if (isFirstTrack) 2940L else 0L
+    val skipEnd = if (isLastTrack) 2940L else 0L
+    val a = skipStart + 1L
+    val b = totalSamples - skipEnd
+
+    val matchingOffsets = mutableSetOf<Int>()
+    val sampledChecksums = mutableListOf<String>()
+    var lastUpdateMs = System.currentTimeMillis()
+
+    for (offset in -maxOffsetSamples..maxOffsetSamples) {
+        if (!isActive()) break
+
+        val requiredPreSectors = (-offset + 587) / 588
+        if (offset < 0 && requiredPreSectors > actualPreSectors) continue
+
+        val startSample = actualPreSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR.toLong() + offset.toLong()
+        if (startSample < 0L || startSample + totalSamples > totalBufferSamples) continue
+
+        val now = System.currentTimeMillis()
+        if (now - lastUpdateMs > 100L) {
+            onProgress(offset, (offset + maxOffsetSamples) / (2f * maxOffsetSamples))
+            lastUpdateMs = now
+        }
+
+        var partialV2 = 0L
+        if (b >= a) {
+            var p = a
+            while (p <= b) {
+                val sampleIdx = (startSample + p - 1L).toInt()
+                val sampleVal = readUInt32LE(fullPcm, sampleIdx).toLong() and 0xFFFFFFFFL
+                val prod = sampleVal * p
+                val lo = prod and 0xFFFFFFFFL
+                val hi = (prod ushr 32) and 0xFFFFFFFFL
+                partialV2 = (partialV2 + hi + lo) and 0xFFFFFFFFL
+                p++
+            }
+        }
+        val checksum = partialV2 and 0xFFFFFFFFL
+
+        if (offset % 100 == 0) {
+            val sign = if (offset >= 0) "+" else ""
+            sampledChecksums.add("offset $sign$offset → 0x${checksum.toString(16).uppercase().padStart(8, '0')} [V2]")
+        }
+
+        if (checksum in expectedV2Checksums) {
+            matchingOffsets.add(offset)
+        }
+    }
+
+    return CalibrationOffsetScanResult(
+        matchingOffsets = matchingOffsets,
+        sampledChecksums = sampledChecksums
+    )
+}
+
+private fun readUInt32LE(pcm: ByteArray, sampleIndex: Int): UInt {
+    val b = sampleIndex shl 2
+    val v = (pcm[b].toInt() and 0xFF) or
+        ((pcm[b + 1].toInt() and 0xFF) shl 8) or
+        ((pcm[b + 2].toInt() and 0xFF) shl 16) or
+        ((pcm[b + 3].toInt() and 0xFF) shl 24)
+    return v.toUInt()
+}
