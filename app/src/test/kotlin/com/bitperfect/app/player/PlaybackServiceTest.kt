@@ -25,6 +25,7 @@ import org.mockito.ArgumentMatchers.eq
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import kotlinx.coroutines.launch
 
 @RunWith(RobolectricTestRunner::class)
 @Config(manifest = Config.NONE)
@@ -324,5 +325,240 @@ class PlaybackServiceTest {
         assertEquals("album_1", itemsAllAlbums?.get(2)?.mediaId)
         assertEquals("Zebra", itemsAllAlbums?.get(2)?.mediaMetadata?.title)
         assertEquals("Artist B", itemsAllAlbums?.get(2)?.mediaMetadata?.subtitle)
+    }
+
+    @Test
+    fun `sessionPlayerListener records played track once and notifies PlayerRepository`() = kotlinx.coroutines.runBlocking {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        com.bitperfect.core.utils.SettingsManager(context).outputFolderUri =
+            "content://com.android.externalstorage.documents/tree/primary%3AMusic"
+
+        var recordedCount = 0
+        var lastRecordedMediaId: String? = null
+        val customRecorder = object : RecentlyPlayedRecorder(context, mockLibraryRepository) {
+            override suspend fun record(mediaItem: MediaItem, outputFolderUri: String?): Boolean {
+                recordedCount++
+                lastRecordedMediaId = mediaItem.mediaId
+                return true
+            }
+        }
+
+        playbackService.recentlyPlayedRecorderOverride = customRecorder
+        playbackService.recordRecentlyPlayedDelayMs = 0L
+
+        val app = context as com.bitperfect.app.BitPerfectApplication
+        val notifiedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val collectJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Unconfined).launch {
+            app.playerRepository.onRecentlyPlayedUpdated.collect {
+                notifiedCount.incrementAndGet()
+            }
+        }
+
+        val item1 = MediaItem.Builder().setMediaId("9001").build()
+        // Transition occurs before play starts (paused initially), then playback starts
+        playbackService.sessionPlayerListener.onMediaItemTransition(
+            item1,
+            androidx.media3.common.Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
+        )
+        playbackService.sessionPlayerListener.onIsPlayingChanged(true)
+        // Second onIsPlayingChanged(true) for the same track transition must not double-record
+        playbackService.sessionPlayerListener.onIsPlayingChanged(true)
+
+        // Drain Main looper & background coroutine
+        val deadline = System.currentTimeMillis() + 2000L
+        while (recordedCount == 0 && System.currentTimeMillis() < deadline) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            kotlinx.coroutines.delay(20L)
+        }
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        collectJob.cancel()
+
+        assertEquals(1, recordedCount)
+        assertEquals("9001", lastRecordedMediaId)
+        assertEquals(1, notifiedCount.get())
+    }
+
+    @Test
+    fun `onSearch and onGetSearchResult search across artists and albums and notify session`() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        com.bitperfect.core.utils.SettingsManager(context).outputFolderUri =
+            "content://com.android.externalstorage.documents/tree/primary%3AMusic"
+
+        val album1 = AlbumInfo(id = 10L, title = "Kind of Blue", artUri = Uri.parse("content://media/external/audio/albumart/10"))
+        val album2 = AlbumInfo(id = 11L, title = "Sketches of Spain", artUri = Uri.parse("content://media/external/audio/albumart/11"))
+        val artist = ArtistInfo(id = 100L, name = "Miles Davis", albums = listOf(album1, album2))
+
+        `when`(mockLibraryRepository.getLibrary(any())).thenReturn(listOf(artist))
+        `when`(
+            mockLibraryRepository.searchTracks(
+                org.mockito.ArgumentMatchers.anyString(),
+                any(),
+                org.mockito.ArgumentMatchers.anyInt()
+            )
+        ).thenReturn(emptyList())
+
+        val innerClass = Class.forName("com.bitperfect.app.player.PlaybackService\$BrowseCallback")
+        val constructor = innerClass.getDeclaredConstructors()[0]
+        constructor.isAccessible = true
+        val callback = constructor.newInstance(playbackService)
+
+        val onSearchMethod = callback::class.java.getDeclaredMethods().first { it.name == "onSearch" }
+        onSearchMethod.isAccessible = true
+        val onGetSearchResultMethod = callback::class.java.getDeclaredMethods().first { it.name == "onGetSearchResult" }
+        onGetSearchResultMethod.isAccessible = true
+
+        val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe")
+        unsafeField.isAccessible = true
+        val unsafe = unsafeField.get(null)
+        val allocateInstance = unsafe.javaClass.getDeclaredMethod("allocateInstance", Class::class.java)
+        val dummyController = allocateInstance.invoke(unsafe, MediaSession.ControllerInfo::class.java) as MediaSession.ControllerInfo
+        val mockSession = mock(MediaLibrarySession::class.java)
+
+        @Suppress("UNCHECKED_CAST")
+        val searchFuture = onSearchMethod.invoke(
+            callback,
+            mockSession,
+            dummyController,
+            "Miles Davis",
+            null
+        ) as ListenableFuture<androidx.media3.session.LibraryResult<Void>>
+        searchFuture.get()
+
+        // Must notify Android Auto / MediaLibrarySession of exact search result count (1 artist + 2 albums = 3)
+        org.mockito.Mockito.verify(mockSession).notifySearchResultChanged(
+            eq(dummyController),
+            eq("Miles Davis"),
+            eq(3),
+            org.mockito.ArgumentMatchers.isNull()
+        )
+
+        @Suppress("UNCHECKED_CAST")
+        val resultFuture = onGetSearchResultMethod.invoke(
+            callback,
+            mockSession,
+            dummyController,
+            "Miles Davis",
+            0,
+            Int.MAX_VALUE,
+            null
+        ) as ListenableFuture<androidx.media3.session.LibraryResult<ImmutableList<MediaItem>>>
+        val items = resultFuture.get().value
+
+        assertEquals(3, items?.size)
+        assertEquals("artist_Miles Davis", items?.get(0)?.mediaId)
+        assertEquals("album_10", items?.get(1)?.mediaId)
+        assertEquals("album_11", items?.get(2)?.mediaId)
+
+        // Also search by album title
+        @Suppress("UNCHECKED_CAST")
+        val albumSearchFuture = onSearchMethod.invoke(
+            callback,
+            mockSession,
+            dummyController,
+            "Sketches",
+            null
+        ) as ListenableFuture<androidx.media3.session.LibraryResult<Void>>
+        albumSearchFuture.get()
+
+        org.mockito.Mockito.verify(mockSession).notifySearchResultChanged(
+            eq(dummyController),
+            eq("Sketches"),
+            eq(1),
+            org.mockito.ArgumentMatchers.isNull()
+        )
+
+        @Suppress("UNCHECKED_CAST")
+        val albumResultFuture = onGetSearchResultMethod.invoke(
+            callback,
+            mockSession,
+            dummyController,
+            "Sketches",
+            0,
+            10,
+            null
+        ) as ListenableFuture<androidx.media3.session.LibraryResult<ImmutableList<MediaItem>>>
+        val albumItems = albumResultFuture.get().value
+
+        assertEquals(1, albumItems?.size)
+        assertEquals("album_11", albumItems?.get(0)?.mediaId)
+        assertEquals("Sketches of Spain", albumItems?.get(0)?.mediaMetadata?.title)
+        assertEquals("Miles Davis", albumItems?.get(0)?.mediaMetadata?.subtitle)
+    }
+
+    @Test
+    fun `onGetChildren album returns tracks and onAddMediaItems resolves voice search`() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        com.bitperfect.core.utils.SettingsManager(context).outputFolderUri =
+            "content://com.android.externalstorage.documents/tree/primary%3AMusic"
+
+        val album = AlbumInfo(id = 42L, title = "Blue Train", artUri = Uri.parse("content://media/external/audio/albumart/42"))
+        val artist = ArtistInfo(id = 7L, name = "John Coltrane", albums = listOf(album))
+        val track = TrackInfo(
+            id = 701L,
+            title = "Blue Train",
+            artist = "John Coltrane",
+            albumTitle = "Blue Train",
+            durationMs = 640_000L,
+            trackNumber = 1,
+            filePath = null,
+            dataPath = null,
+            albumId = 42L
+        )
+
+        `when`(mockLibraryRepository.getLibrary(any())).thenReturn(listOf(artist))
+        `when`(mockLibraryRepository.getTracksForAlbum(eq(42L), any())).thenReturn(listOf(track) to 1)
+
+        val innerClass = Class.forName("com.bitperfect.app.player.PlaybackService\$BrowseCallback")
+        val constructor = innerClass.getDeclaredConstructors()[0]
+        constructor.isAccessible = true
+        val callback = constructor.newInstance(playbackService)
+
+        val unsafeField = Class.forName("sun.misc.Unsafe").getDeclaredField("theUnsafe")
+        unsafeField.isAccessible = true
+        val unsafe = unsafeField.get(null)
+        val allocateInstance = unsafe.javaClass.getDeclaredMethod("allocateInstance", Class::class.java)
+        val dummyController = allocateInstance.invoke(unsafe, MediaSession.ControllerInfo::class.java)
+        val dummySession = allocateInstance.invoke(unsafe, MediaLibrarySession::class.java)
+
+        val onGetChildrenMethod = callback::class.java.getDeclaredMethods().first { it.name == "onGetChildren" }
+        onGetChildrenMethod.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val childrenFuture = onGetChildrenMethod.invoke(
+            callback,
+            dummySession,
+            dummyController,
+            "album_42",
+            0,
+            Int.MAX_VALUE,
+            null
+        ) as ListenableFuture<androidx.media3.session.LibraryResult<ImmutableList<MediaItem>>>
+        val albumTracks = childrenFuture.get().value
+        assertEquals(1, albumTracks?.size)
+        assertEquals("701", albumTracks?.get(0)?.mediaId)
+        assertEquals(true, albumTracks?.get(0)?.mediaMetadata?.isPlayable)
+        assertEquals(false, albumTracks?.get(0)?.mediaMetadata?.isBrowsable)
+
+        // Voice search item (empty mediaId with RequestMetadata.searchQuery)
+        val voiceItem = MediaItem.Builder()
+            .setMediaId("")
+            .setRequestMetadata(
+                MediaItem.RequestMetadata.Builder()
+                    .setSearchQuery("John Coltrane")
+                    .build()
+            )
+            .build()
+
+        val onAddMediaItemsMethod = callback::class.java.getDeclaredMethods().first { it.name == "onAddMediaItems" }
+        onAddMediaItemsMethod.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val resolvedFuture = onAddMediaItemsMethod.invoke(
+            callback,
+            mock(MediaSession::class.java),
+            dummyController,
+            listOf(voiceItem)
+        ) as ListenableFuture<List<MediaItem>>
+        val resolved = resolvedFuture.get()
+        assertEquals(1, resolved.size)
+        assertEquals("701", resolved[0].mediaId)
     }
 }

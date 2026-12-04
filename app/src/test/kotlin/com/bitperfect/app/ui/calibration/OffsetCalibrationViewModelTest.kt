@@ -300,6 +300,267 @@ class OffsetCalibrationViewModelTest {
         verify(exactly = 1) { offsetRepo.saveCalibratedOffset("PIONEER", "BD-RW BDR-XD08", 667) }
     }
 
+    private fun computeTrackV2ChecksumForOffset(
+        fullPcm: ByteArray,
+        totalSectors: Int,
+        actualPreSectors: Int,
+        offsetSamples: Int,
+        isFirstTrack: Boolean = false,
+        isLastTrack: Boolean = false
+    ): Long {
+        val startByte = actualPreSectors * CALIBRATION_SECTOR_BYTES + offsetSamples * 4
+        val slice = fullPcm.copyOfRange(startByte, startByte + totalSectors * CALIBRATION_SECTOR_BYTES)
+        val acc = com.bitperfect.app.usb.ChecksumAccumulator(
+            totalSamples = totalSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR,
+            isFirstTrack = isFirstTrack,
+            isLastTrack = isLastTrack
+        )
+        acc.accumulate(slice)
+        return acc.finalise().second
+    }
+
+    @Test
+    fun `finds +6 offset on V2-only pressing even when unrelated V1 pressings exist`() = runTest(testDispatcher) {
+        val toc = DiscToc(
+            tracks = listOf(TocEntry(1, 150), TocEntry(2, 1000), TocEntry(3, 1020)),
+            leadOutLba = 1200
+        )
+        val sectorsToRead = 6 + 20 + 6
+        val fullPcm = buildDeterministicPcm(sectorsToRead, startLba = 994)
+        val crcV2AtPlus6 = computeTrackV2ChecksumForOffset(
+            fullPcm = fullPcm,
+            totalSectors = 20,
+            actualPreSectors = 6,
+            offsetSamples = 6
+        )
+
+        val arService = mockk<AccurateRipService>()
+        every { arService.getAccurateRipUrl(toc) } returns "http://www.accuraterip.com/v2only_mixed.bin"
+        coEvery { arService.checkIsKeyDisc(toc) } returns true
+        coEvery { arService.getExpectedChecksums(toc) } returns listOf(
+            // Non-matching V1 pressings (higher confidence, different pressing)
+            AccurateRipDiscPressing(
+                discId1 = 1L,
+                discId2 = 2L,
+                tracks = mapOf(2 to AccurateRipTrackMetadata(crcV1 = 0xDEADBEEFL, crcV2 = 0xCAFEBABEL, confidence = 200))
+            ),
+            // User's modern V2-only pressing (crcV1 == 0, crcV2 != 0, conf > 0)
+            AccurateRipDiscPressing(
+                discId1 = 1L,
+                discId2 = 2L,
+                tracks = mapOf(2 to AccurateRipTrackMetadata(crcV1 = 0L, crcV2 = crcV2AtPlus6, confidence = 5))
+            ),
+            // True zero-confidence placeholder
+            AccurateRipDiscPressing(
+                discId1 = 1L,
+                discId2 = 2L,
+                tracks = mapOf(2 to AccurateRipTrackMetadata(crcV1 = 0L, crcV2 = 0L, confidence = 0))
+            )
+        )
+
+        val driveStatusFlow = MutableStateFlow<DriveStatus>(DriveStatus.Empty(testDriveInfo))
+        val viewModel = OffsetCalibrationViewModel(
+            accurateRipService = arService,
+            driveOffsetRepository = mockk(),
+            injectedDriveStatusFlow = driveStatusFlow,
+            ejectDrive = {
+                driveStatusFlow.value = DriveStatus.Open(testDriveInfo)
+                true
+            },
+            readTrackPcm = { _, _, _ -> CalibrationReadResult(fullPcm, 2, 0, false) },
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher,
+            confirmationDelayMs = 0L
+        )
+
+        driveStatusFlow.value = DriveStatus.DiscReady(testDriveInfo, toc)
+
+        assertEquals(CalibrationStepState.Success, viewModel.uiState.value.steps[0])
+        assertEquals(listOf(setOf(6)), viewModel.uiState.value.candidateSets)
+        val report = viewModel.uiState.value.sessionReport.single()
+        assertEquals(setOf(6), report.matchingOffsets)
+        assertTrue(report.debugInfo!!.expectedChecksums.any { it.contains("[V2]") && it.contains("conf 5") })
+        assertTrue(report.debugInfo!!.expectedChecksums.any { it.contains("1 zero-confidence placeholder(s) filtered") })
+    }
+
+    @Test
+    fun `full 3-disc calibration at +6 succeeds across mixed V2-only and V1 discs`() = runTest(testDispatcher) {
+        val tocs = listOf(
+            DiscToc(listOf(TocEntry(1, 150), TocEntry(2, 1000), TocEntry(3, 1020)), 1200),
+            DiscToc(listOf(TocEntry(1, 150), TocEntry(2, 2000), TocEntry(3, 2020)), 2200),
+            DiscToc(listOf(TocEntry(1, 150), TocEntry(2, 3000), TocEntry(3, 3020)), 3200)
+        )
+        val pcms = listOf(
+            buildDeterministicPcm(32, startLba = 994),
+            buildDeterministicPcm(32, startLba = 1994),
+            buildDeterministicPcm(32, startLba = 2994)
+        )
+        val v2Disc0 = computeTrackV2ChecksumForOffset(pcms[0], 20, 6, 6)
+        val v2Disc1 = computeTrackV2ChecksumForOffset(pcms[1], 20, 6, 6)
+        val v1Disc2 = computeTrack2V1ChecksumForOffset(pcms[2], 20, 6, 6)
+
+        val arService = mockk<AccurateRipService>()
+        tocs.forEachIndexed { i, toc ->
+            every { arService.getAccurateRipUrl(toc) } returns "http://www.accuraterip.com/disc$i.bin"
+            coEvery { arService.checkIsKeyDisc(toc) } returns true
+        }
+        // Disc 1: unrelated V1 + matching V2-only at +6
+        coEvery { arService.getExpectedChecksums(tocs[0]) } returns listOf(
+            AccurateRipDiscPressing(1L, 1L, mapOf(2 to AccurateRipTrackMetadata(0x11111111L, 0x22222222L, 120))),
+            AccurateRipDiscPressing(1L, 1L, mapOf(2 to AccurateRipTrackMetadata(0L, v2Disc0, 8)))
+        )
+        // Disc 2: unrelated V1 + matching V2-only at +6
+        coEvery { arService.getExpectedChecksums(tocs[1]) } returns listOf(
+            AccurateRipDiscPressing(2L, 2L, mapOf(2 to AccurateRipTrackMetadata(0x33333333L, 0x44444444L, 90))),
+            AccurateRipDiscPressing(2L, 2L, mapOf(2 to AccurateRipTrackMetadata(0L, v2Disc1, 3)))
+        )
+        // Disc 3: matching V1 at +6
+        coEvery { arService.getExpectedChecksums(tocs[2]) } returns listOf(
+            AccurateRipDiscPressing(3L, 3L, mapOf(2 to AccurateRipTrackMetadata(v1Disc2, null, 25)))
+        )
+
+        val offsetRepo = mockk<DriveOffsetRepository>()
+        every { offsetRepo.saveCalibratedOffset("ASUS", "SDRW-08D2S-U", 6) } just runs
+        val asusDrive = DriveInfo("ASUS", "SDRW-08D2S-U", "BA01", isOptical = true)
+        val driveStatusFlow = MutableStateFlow<DriveStatus>(DriveStatus.Empty(asusDrive))
+        var scanIndex = 0
+
+        val viewModel = OffsetCalibrationViewModel(
+            accurateRipService = arService,
+            driveOffsetRepository = offsetRepo,
+            injectedDriveStatusFlow = driveStatusFlow,
+            ejectDrive = {
+                driveStatusFlow.value = DriveStatus.Open(asusDrive)
+                true
+            },
+            readTrackPcm = { _, _, _ -> CalibrationReadResult(pcms[scanIndex++], 2, 0, false) },
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher,
+            confirmationDelayMs = 0L
+        )
+
+        tocs.forEachIndexed { idx, toc ->
+            if (idx > 0) viewModel.setActiveStepIndex(idx)
+            driveStatusFlow.value = DriveStatus.DiscReady(asusDrive, toc)
+            assertEquals(CalibrationStepState.Success, viewModel.uiState.value.steps[idx])
+        }
+
+        assertEquals(CalibrationResult(offset = 6, passed = true), viewModel.uiState.value.calibrationResult)
+        viewModel.saveOffset(6)
+        assertEquals(SaveState.Finished, viewModel.uiState.value.saveState)
+        verify(exactly = 1) { offsetRepo.saveCalibratedOffset("ASUS", "SDRW-08D2S-U", 6) }
+    }
+
+    @Test
+    fun `falls back to Track 3 when Track 2 yields zero matching offsets`() = runTest(testDispatcher) {
+        val toc = DiscToc(
+            tracks = listOf(TocEntry(1, 150), TocEntry(2, 1000), TocEntry(3, 1020), TocEntry(4, 1040)),
+            leadOutLba = 1200
+        )
+        val fullPcmTrack2 = buildDeterministicPcm(32, startLba = 994)
+        val fullPcmTrack3 = buildDeterministicPcm(32, startLba = 1014)
+        val track3V1AtPlus6 = computeTrack2V1ChecksumForOffset(fullPcmTrack3, 20, 6, 6)
+
+        val arService = mockk<AccurateRipService>()
+        every { arService.getAccurateRipUrl(toc) } returns "http://www.accuraterip.com/fallback.bin"
+        coEvery { arService.checkIsKeyDisc(toc) } returns true
+        coEvery { arService.getExpectedChecksums(toc) } returns listOf(
+            AccurateRipDiscPressing(
+                1L,
+                2L,
+                mapOf(
+                    // Track 2 doesn't match this pressing
+                    2 to AccurateRipTrackMetadata(0x12345678L, null, 10),
+                    // Track 3 matches +6
+                    3 to AccurateRipTrackMetadata(track3V1AtPlus6, null, 10)
+                )
+            )
+        )
+
+        val driveStatusFlow = MutableStateFlow<DriveStatus>(DriveStatus.Empty(testDriveInfo))
+        val requestedStartLbas = mutableListOf<Int>()
+        val viewModel = OffsetCalibrationViewModel(
+            accurateRipService = arService,
+            driveOffsetRepository = mockk(),
+            injectedDriveStatusFlow = driveStatusFlow,
+            ejectDrive = {
+                driveStatusFlow.value = DriveStatus.Open(testDriveInfo)
+                true
+            },
+            readTrackPcm = { readStartLba, _, _ ->
+                requestedStartLbas.add(readStartLba)
+                val pcm = if (readStartLba < 860) fullPcmTrack2 else fullPcmTrack3
+                CalibrationReadResult(pcm, 2, 0, false)
+            },
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher,
+            confirmationDelayMs = 0L
+        )
+
+        driveStatusFlow.value = DriveStatus.DiscReady(testDriveInfo, toc)
+
+        assertEquals(CalibrationStepState.Success, viewModel.uiState.value.steps[0])
+        assertEquals(listOf(setOf(6)), viewModel.uiState.value.candidateSets)
+        assertEquals(2, requestedStartLbas.size)
+        assertEquals(3, viewModel.uiState.value.sessionReport.single().debugInfo!!.trackUsed)
+    }
+
+    @Test
+    fun `clamps readSectors at lead-out on last-track scan and still detects +6 offset`() = runTest(testDispatcher) {
+        // 2-track disc where only Track 2 (the last track) has valid AR checksums
+        val toc = DiscToc(
+            tracks = listOf(TocEntry(1, 150), TocEntry(2, 1000)),
+            leadOutLba = 1030
+        )
+        // totalSectors = 30, pre = 6, post = 6 -> buffer sectors = 42, physical readable sectors = 6 + 30 = 36
+        val physicalPcm = buildDeterministicPcm(36, startLba = 994)
+        val paddedForExpected = physicalPcm.copyOf(42 * CALIBRATION_SECTOR_BYTES)
+        val expectedV2AtPlus6 = computeTrackV2ChecksumForOffset(
+            fullPcm = paddedForExpected,
+            totalSectors = 30,
+            actualPreSectors = 6,
+            offsetSamples = 6,
+            isFirstTrack = false,
+            isLastTrack = true
+        )
+
+        val arService = mockk<AccurateRipService>()
+        every { arService.getAccurateRipUrl(toc) } returns "http://www.accuraterip.com/two_track.bin"
+        coEvery { arService.checkIsKeyDisc(toc) } returns true
+        coEvery { arService.getExpectedChecksums(toc) } returns listOf(
+            AccurateRipDiscPressing(
+                1L,
+                2L,
+                mapOf(2 to AccurateRipTrackMetadata(0L, expectedV2AtPlus6, 12))
+            )
+        )
+
+        var requestedSectors = -1
+        val driveStatusFlow = MutableStateFlow<DriveStatus>(DriveStatus.Empty(testDriveInfo))
+        val viewModel = OffsetCalibrationViewModel(
+            accurateRipService = arService,
+            driveOffsetRepository = mockk(),
+            injectedDriveStatusFlow = driveStatusFlow,
+            ejectDrive = {
+                driveStatusFlow.value = DriveStatus.Open(testDriveInfo)
+                true
+            },
+            readTrackPcm = { _, sectorsToRead, _ ->
+                requestedSectors = sectorsToRead
+                CalibrationReadResult(physicalPcm, 2, 0, false)
+            },
+            ioDispatcher = testDispatcher,
+            defaultDispatcher = testDispatcher,
+            confirmationDelayMs = 0L
+        )
+
+        driveStatusFlow.value = DriveStatus.DiscReady(testDriveInfo, toc)
+
+        assertEquals(36, requestedSectors)
+        assertEquals(CalibrationStepState.Success, viewModel.uiState.value.steps[0])
+        assertEquals(listOf(setOf(6)), viewModel.uiState.value.candidateSets)
+    }
+
     @Test
     fun `saveOffset reports error when no drive has ever been connected`() = runTest(testDispatcher) {
         val arService = mockk<AccurateRipService>()

@@ -132,4 +132,60 @@ class LibraryRepositoryTest {
             repository.getLatestRippedAlbums("content://com.android.externalstorage.documents/tree/primary%3AMusic")
         )
     }
+
+    @Test
+    fun searchTracks_blankQueryOrNullUri_returnsEmpty() {
+        assertEquals(emptyList<Any>(), repository.searchTracks("", "content://com.android.externalstorage.documents/tree/primary%3AMusic"))
+        assertEquals(emptyList<Any>(), repository.searchTracks("   ", "content://com.android.externalstorage.documents/tree/primary%3AMusic"))
+        assertEquals(emptyList<Any>(), repository.searchTracks("Miles Davis", null))
+        assertEquals(emptyList<Any>(), repository.searchTracks("Miles Davis", "content://com.android.externalstorage.documents/tree/primary%3AMusic", limit = 0))
+    }
+
+    @Test
+    fun searchTracks_queriesMediaStoreAndFiltersByArtistAndAlbumTokens() {
+        val mockProvider = object : android.content.ContentProvider() {
+            override fun onCreate(): Boolean = true
+            override fun query(
+                uri: Uri,
+                projection: Array<out String>?,
+                selection: String?,
+                selectionArgs: Array<out String>?,
+                sortOrder: String?
+            ): android.database.Cursor {
+                val cursor = android.database.MatrixCursor(
+                    arrayOf(
+                        android.provider.MediaStore.Audio.Media._ID,
+                        android.provider.MediaStore.Audio.Media.TITLE,
+                        android.provider.MediaStore.Audio.Media.TRACK,
+                        android.provider.MediaStore.Audio.Media.DURATION,
+                        android.provider.MediaStore.Audio.Media.ALBUM_ID,
+                        android.provider.MediaStore.Audio.Media.ARTIST,
+                        android.provider.MediaStore.Audio.Media.ALBUM,
+                        android.provider.MediaStore.Audio.Media.DATA
+                    )
+                )
+                cursor.addRow(arrayOf(101L, "So What", 1, 544_000L, 20L, "Miles Davis", "Kind of Blue", "/storage/Music/Miles Davis/Kind of Blue/01.flac"))
+                cursor.addRow(arrayOf(102L, "Time", 4, 413_000L, 10L, "Pink Floyd", "Dark Side of the Moon", "/storage/Music/Pink Floyd/Dark Side/04.flac"))
+                return cursor
+            }
+            override fun getType(uri: Uri): String? = null
+            override fun insert(uri: Uri, values: android.content.ContentValues?): Uri? = null
+            override fun delete(uri: Uri, selection: String?, selectionArgs: Array<out String>?): Int = 0
+            override fun update(uri: Uri, values: android.content.ContentValues?, selection: String?, selectionArgs: Array<out String>?): Int = 0
+        }
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(
+            android.provider.MediaStore.AUTHORITY,
+            mockProvider
+        )
+
+        val matches = repository.searchTracks(
+            "Miles Blue",
+            "content://com.android.externalstorage.documents/tree/primary%3AMusic"
+        )
+        assertEquals(1, matches.size)
+        assertEquals(101L, matches[0].id)
+        assertEquals("So What", matches[0].title)
+        assertEquals("Miles Davis", matches[0].artist)
+        assertEquals("Kind of Blue", matches[0].albumTitle)
+    }
 }

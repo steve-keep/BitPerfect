@@ -29,4 +29,7 @@
     <string name="unknown_offset_banner_subtitle">%1$s needs a sample offset for AccurateRip verification.</string>
     <string name="unknown_offset_enter_short">Enter Offset</string>
     <string name="unknown_offset_calibrate_short">Calibrate</string>
+    <string name="auto_search_group_artists">Artists</string>
+    <string name="auto_search_group_albums">Albums</string>
+    <string name="auto_search_group_songs">Songs</string>
 </resources>

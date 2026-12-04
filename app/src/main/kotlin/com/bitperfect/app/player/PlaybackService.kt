@@ -34,9 +34,12 @@ import com.bitperfect.core.output.OutputDevice
 import com.bitperfect.plugin.usbdac.ExoPlayerProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
@@ -86,6 +89,84 @@ class PlaybackService : MediaLibraryService() {
     private val settingsManager: SettingsManager by lazy { SettingsManager(this) }
     private val outputRepository: OutputRepository
         get() = (application as BitPerfectApplication).outputRepository
+
+    @androidx.annotation.VisibleForTesting
+    internal var recentlyPlayedRecorderOverride: RecentlyPlayedRecorder? = null
+
+    @androidx.annotation.VisibleForTesting
+    internal var recordRecentlyPlayedDelayMs: Long = 500L
+
+    private val defaultRecentlyPlayedRecorder: RecentlyPlayedRecorder by lazy {
+        RecentlyPlayedRecorder(
+            context = this,
+            libraryRepository = libraryRepository,
+            speakerTypeProviderProvider = { (application as? BitPerfectApplication)?.speakerTypeProvider }
+        )
+    }
+
+    private val recentlyPlayedRecorder: RecentlyPlayedRecorder
+        get() = recentlyPlayedRecorderOverride ?: defaultRecentlyPlayedRecorder
+
+    private var observedSessionPlayer: Player? = null
+    private var activeTransitionToken: Long = 0L
+    private var lastRecordedTransitionToken: Long = -1L
+    private var scheduledTransitionToken: Long = -1L
+    private var pendingTransitionItem: MediaItem? = null
+    private var pendingRecordJob: Job? = null
+
+    private fun scheduleRecordRecentlyPlayed(token: Long, mediaItem: MediaItem) {
+        scheduledTransitionToken = token
+        pendingRecordJob?.cancel()
+        pendingRecordJob = serviceScope.launch {
+            if (recordRecentlyPlayedDelayMs > 0L) {
+                delay(recordRecentlyPlayedDelayMs)
+            }
+            if (activeTransitionToken != token || lastRecordedTransitionToken == token) {
+                return@launch
+            }
+            val recorded = recentlyPlayedRecorder.record(mediaItem, settingsManager.outputFolderUri)
+            if (recorded) {
+                lastRecordedTransitionToken = token
+                (application as? BitPerfectApplication)?.playerRepository?.notifyRecentlyPlayedUpdated()
+                mediaLibrarySession?.notifyChildrenChanged("recent_albums", Int.MAX_VALUE, null)
+            }
+        }
+    }
+
+    @androidx.annotation.VisibleForTesting
+    internal val sessionPlayerListener = object : Player.Listener {
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            pendingRecordJob?.cancel()
+            pendingRecordJob = null
+            scheduledTransitionToken = -1L
+            if (mediaItem == null) {
+                pendingTransitionItem = null
+                return
+            }
+            activeTransitionToken++
+            pendingTransitionItem = mediaItem
+            val p = observedSessionPlayer
+            if (p != null && (p.isPlaying || p.playWhenReady)) {
+                scheduleRecordRecentlyPlayed(activeTransitionToken, mediaItem)
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            if (!isPlaying) return
+            val item = observedSessionPlayer?.currentMediaItem ?: pendingTransitionItem ?: return
+            val token = activeTransitionToken
+            if (lastRecordedTransitionToken != token && scheduledTransitionToken != token) {
+                scheduleRecordRecentlyPlayed(token, item)
+            }
+        }
+    }
+
+    private fun attachSessionPlayerListener(targetPlayer: Player?) {
+        if (observedSessionPlayer === targetPlayer) return
+        observedSessionPlayer?.removeListener(sessionPlayerListener)
+        observedSessionPlayer = targetPlayer
+        targetPlayer?.addListener(sessionPlayerListener)
+    }
 
     @androidx.media3.common.util.UnstableApi
 
@@ -179,6 +260,7 @@ class PlaybackService : MediaLibraryService() {
         mediaLibrarySession = MediaLibrarySession.Builder(this, exoPlayer, BrowseCallback())
             .setSessionActivity(sessionActivityPendingIntent)
             .build()
+        attachSessionPlayerListener(exoPlayer)
 
         serviceScope.launch {
             outputRepository.activeDevice.collect { device ->
@@ -222,6 +304,7 @@ class PlaybackService : MediaLibraryService() {
             // Set session.player FIRST so Media3 can reset the session state,
             // then activate the provider to populate the queue afterwards.
             session.player = provider.player
+            attachSessionPlayerListener(provider.player)
             WiimDebugLogger.log("2. session.player assigned")
 
             (provider as? com.bitperfect.plugin.wiim.WiimPlayerProvider)?.activate()
@@ -247,7 +330,9 @@ class PlaybackService : MediaLibraryService() {
             )
             WiimDebugLogger.log("4. overrideMetadataFromHandoff done: mediaId=${firstTrack?.id}, title=${firstTrack?.title}")
         } else {
-            session.player = player ?: return
+            val fallbackPlayer = player ?: return
+            session.player = fallbackPlayer
+            attachSessionPlayerListener(fallbackPlayer)
         }
     }
 
@@ -263,6 +348,7 @@ class PlaybackService : MediaLibraryService() {
             val provider = plugin.createPlayerProvider(this, target, handoff)
             activeProvider = provider
             session.player = provider.player
+            attachSessionPlayerListener(provider.player)
             val audioManager = getSystemService(AudioManager::class.java)
             val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
             val currentDacVolume = (application as BitPerfectApplication).usbDacVolumeFlow.value
@@ -285,6 +371,7 @@ class PlaybackService : MediaLibraryService() {
             newPlayer.prepare()
             if (wasPlaying) newPlayer.play()
             session.player = newPlayer
+            attachSessionPlayerListener(newPlayer)
         }
     }
 
@@ -312,12 +399,63 @@ class PlaybackService : MediaLibraryService() {
             }
         }
 
-        session.player = player ?: return
+        val activeLocalPlayer = player ?: return
+        session.player = activeLocalPlayer
+        attachSessionPlayerListener(activeLocalPlayer)
     }
 
 
 
+    private fun safeGetString(resId: Int, fallback: String): String = try {
+        getString(resId)
+    } catch (_: Exception) {
+        fallback
+    }
+
+    private fun performLibrarySearch(query: String): List<MediaItem> {
+        val outputFolderUri = settingsManager.outputFolderUri
+        val artists = libraryRepository.getLibrary(outputFolderUri)
+        val tracks = libraryRepository.searchTracks(query, outputFolderUri, limit = 25)
+        return AndroidAutoSearchHelper.searchMediaItems(
+            query = query,
+            artists = artists,
+            tracks = tracks,
+            artistThumbnailProvider = { artistName ->
+                libraryRepository.getArtistThumbnailUrl(artistName, outputFolderUri)
+            },
+            artistsGroupTitle = safeGetString(com.bitperfect.app.R.string.auto_search_group_artists, "Artists"),
+            albumsGroupTitle = safeGetString(com.bitperfect.app.R.string.auto_search_group_albums, "Albums"),
+            songsGroupTitle = safeGetString(com.bitperfect.app.R.string.auto_search_group_songs, "Songs")
+        )
+    }
+
     private inner class BrowseCallback : MediaLibrarySession.Callback {
+
+        private val searchCacheLock = Any()
+        private var cachedSearchKey: String? = null
+        private var cachedSearchTimestampMs: Long = 0L
+        private var cachedSearchResults: List<MediaItem> = emptyList()
+
+        private fun getOrComputeSearchResults(query: String, forceRefresh: Boolean = false): List<MediaItem> {
+            val normalizedKey = query.trim().lowercase()
+            if (normalizedKey.isEmpty()) return emptyList()
+            val now = System.currentTimeMillis()
+            synchronized(searchCacheLock) {
+                if (!forceRefresh &&
+                    cachedSearchKey == normalizedKey &&
+                    (now - cachedSearchTimestampMs) <= 10_000L
+                ) {
+                    return cachedSearchResults
+                }
+            }
+            val fresh = performLibrarySearch(query)
+            synchronized(searchCacheLock) {
+                cachedSearchKey = normalizedKey
+                cachedSearchTimestampMs = now
+                cachedSearchResults = fresh
+            }
+            return fresh
+        }
 
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
@@ -345,6 +483,84 @@ class PlaybackService : MediaLibraryService() {
                 .build()
 
             return Futures.immediateFuture(LibraryResult.ofItem(rootItem, resultParams))
+        }
+
+        override fun onSearch(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<Void>> {
+            val results = getOrComputeSearchResults(query, forceRefresh = true)
+            session.notifySearchResultChanged(browser, query, results.size, params)
+            return Futures.immediateFuture(LibraryResult.ofVoid(params))
+        }
+
+        override fun onGetSearchResult(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            query: String,
+            page: Int,
+            pageSize: Int,
+            params: LibraryParams?
+        ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            val results = getOrComputeSearchResults(query, forceRefresh = false)
+            val safePage = page.coerceAtLeast(0).toLong()
+            val safePageSize = if (pageSize <= 0) results.size.toLong() else pageSize.toLong()
+            val fromIndex = (safePage * safePageSize).coerceAtMost(results.size.toLong()).toInt()
+            val toIndex = ((fromIndex.toLong() + safePageSize).coerceAtMost(results.size.toLong())).toInt()
+            val paged = if (fromIndex >= toIndex) emptyList() else results.subList(fromIndex, toIndex)
+
+            val styleExtras = Bundle().apply {
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
+            }
+            val resultParams = LibraryParams.Builder().setExtras(styleExtras).build()
+            return Futures.immediateFuture(LibraryResult.ofItemList(ImmutableList.copyOf(paged), resultParams))
+        }
+
+        override fun onGetItem(
+            session: MediaLibrarySession,
+            browser: MediaSession.ControllerInfo,
+            mediaId: String
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            val outputFolderUri = settingsManager.outputFolderUri
+            val item: MediaItem? = when {
+                mediaId.startsWith("artist_") -> {
+                    val artistName = mediaId.removePrefix("artist_")
+                    val artist = libraryRepository.getLibrary(outputFolderUri).find { it.name == artistName }
+                    artist?.let {
+                        val thumb = libraryRepository.getArtistThumbnailUrl(it.name, outputFolderUri)
+                        val artworkUri = thumb?.let { url -> android.net.Uri.parse(url) } ?: it.albums.firstOrNull()?.artUri
+                        AndroidAutoSearchHelper.buildArtistMediaItem(it, artworkUri)
+                    }
+                }
+                mediaId.startsWith("album_") -> {
+                    val albumId = mediaId.removePrefix("album_").toLongOrNull()
+                    if (albumId != null) {
+                        val artists = libraryRepository.getLibrary(outputFolderUri)
+                        val match = artists.firstNotNullOfOrNull { artist ->
+                            artist.albums.find { it.id == albumId }?.let { artist to it }
+                        }
+                        match?.let { (artist, album) ->
+                            AndroidAutoSearchHelper.buildAlbumMediaItem(artist.name, album)
+                        }
+                    } else null
+                }
+                else -> {
+                    val trackId = mediaId.toLongOrNull()
+                    trackId?.let { id ->
+                        libraryRepository.getTrack(id, outputFolderUri)?.let { track ->
+                            AndroidAutoSearchHelper.buildPlayableTrackMediaItem(track)
+                        }
+                    }
+                }
+            }
+            return if (item != null) {
+                Futures.immediateFuture(LibraryResult.ofItem(item, null))
+            } else {
+                Futures.immediateFuture(LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE))
+            }
         }
 
         override fun onGetChildren(
@@ -405,24 +621,7 @@ class PlaybackService : MediaLibraryService() {
                 "recent_added" -> {
                     val recentAddedAlbums = libraryRepository.getLatestRippedAlbums(outputFolderUri)
                     recentAddedAlbums.map { (artist, album) ->
-                        val albumExtras = Bundle().apply {
-                            putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                            putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                        }
-                        MediaItem.Builder()
-                            .setMediaId("album_${album.id}")
-                            .setMediaMetadata(
-                                MediaMetadata.Builder()
-                                    .setTitle(album.title)
-                                    .setSubtitle(artist.name)
-                                    .setArtist(artist.name)
-                                    .setArtworkUri(album.artUri)
-                                    .setIsBrowsable(true)
-                                    .setIsPlayable(true)
-                                    .setExtras(albumExtras)
-                                    .build()
-                            )
-                            .build()
+                        AndroidAutoSearchHelper.buildAlbumMediaItem(artist.name, album)
                     }
                 }
                 "recent_albums" -> {
@@ -464,47 +663,13 @@ class PlaybackService : MediaLibraryService() {
                                 recentlyPlayedItems.add(artistItem)
                                 processedArtists.add(artistInfo.name)
                             } else {
-                                val albumExtras = Bundle().apply {
-                                    putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                                    putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                                }
                                 recentlyPlayedItems.add(
-                                    MediaItem.Builder()
-                                        .setMediaId("album_${albumInfo.id}")
-                                        .setMediaMetadata(
-                                            MediaMetadata.Builder()
-                                                .setTitle(albumInfo.title)
-                                                .setSubtitle(artistInfo.name)
-                                                .setArtist(artistInfo.name)
-                                                .setArtworkUri(albumInfo.artUri)
-                                                .setIsBrowsable(true)
-                                                .setIsPlayable(true)
-                                                .setExtras(albumExtras)
-                                                .build()
-                                        )
-                                        .build()
+                                    AndroidAutoSearchHelper.buildAlbumMediaItem(artistInfo.name, albumInfo)
                                 )
                             }
                         } else {
-                            val albumExtras = Bundle().apply {
-                                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                            }
                             recentlyPlayedItems.add(
-                                MediaItem.Builder()
-                                    .setMediaId("album_${albumInfo.id}")
-                                    .setMediaMetadata(
-                                        MediaMetadata.Builder()
-                                            .setTitle(albumInfo.title)
-                                            .setSubtitle(artistInfo.name)
-                                            .setArtist(artistInfo.name)
-                                            .setArtworkUri(albumInfo.artUri)
-                                            .setIsBrowsable(true)
-                                            .setIsPlayable(true)
-                                            .setExtras(albumExtras)
-                                            .build()
-                                    )
-                                    .build()
+                                AndroidAutoSearchHelper.buildAlbumMediaItem(artistInfo.name, albumInfo)
                             )
                         }
                     }
@@ -524,69 +689,49 @@ class PlaybackService : MediaLibraryService() {
                     )
 
                     sortedAlbums.map { (artist, album) ->
-                        val albumExtras = Bundle().apply {
-                            putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                            putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                        }
-                        MediaItem.Builder()
-                            .setMediaId("album_${album.id}")
-                            .setMediaMetadata(
-                                MediaMetadata.Builder()
-                                    .setTitle(album.title)
-                                    .setSubtitle(artist.name)
-                                    .setArtist(artist.name)
-                                    .setArtworkUri(album.artUri)
-                                    .setIsBrowsable(true)
-                                    .setIsPlayable(true)
-                                    .setExtras(albumExtras)
-                                    .build()
-                            )
-                            .build()
+                        AndroidAutoSearchHelper.buildAlbumMediaItem(artist.name, album)
                     }
                 }
                 else -> {
-                    if (parentId.startsWith("artist_")) {
-                        val artistName = parentId.removePrefix("artist_")
-                        val artists = libraryRepository.getLibrary(outputFolderUri)
-                        val artistInfo = artists.find { it.name == artistName }
-                        if (artistInfo != null) {
-                            artistInfo.albums.map { album ->
-                                val albumExtras = Bundle().apply {
-                                    putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                                    putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                                }
-                                MediaItem.Builder()
-                                    .setMediaId("album_${album.id}")
-                                    .setMediaMetadata(
-                                        MediaMetadata.Builder()
-                                            .setTitle(album.title)
-                                            .setSubtitle(artistInfo.name)
-                                            .setArtist(artistInfo.name)
-                                            .setArtworkUri(album.artUri)
-                                            .setIsBrowsable(true)
-                                            .setIsPlayable(true)
-                                            .setExtras(albumExtras)
-                                            .build()
-                                    )
-                                    .build()
-                            }
-                        } else {
-                            emptyList()
+                    when {
+                        parentId.startsWith("artist_") -> {
+                            val artistName = parentId.removePrefix("artist_")
+                            val artists = libraryRepository.getLibrary(outputFolderUri)
+                            val artistInfo = artists.find { it.name == artistName }
+                            artistInfo?.albums?.map { album ->
+                                AndroidAutoSearchHelper.buildAlbumMediaItem(artistInfo.name, album)
+                            } ?: emptyList()
                         }
-                    } else {
-                        emptyList()
+                        parentId.startsWith("album_") -> {
+                            val albumId = parentId.removePrefix("album_").toLongOrNull()
+                            if (albumId != null) {
+                                libraryRepository.getTracksForAlbum(albumId, outputFolderUri).first.map { track ->
+                                    AndroidAutoSearchHelper.buildPlayableTrackMediaItem(track)
+                                }
+                            } else {
+                                emptyList()
+                            }
+                        }
+                        else -> emptyList()
                     }
                 }
             }
 
-            val resultParams = if (parentId == "root" || parentId == "recent_added" || parentId == "recent_albums" || parentId == "all_albums" || parentId.startsWith("artist_")) {
-                val styleExtras = Bundle().apply {
-                    putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
-                    putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
+            val resultParams = when {
+                parentId.startsWith("album_") -> {
+                    val listExtras = Bundle().apply {
+                        putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
+                    }
+                    LibraryParams.Builder().setExtras(listExtras).build()
                 }
-                LibraryParams.Builder().setExtras(styleExtras).build()
-            } else {
-                params
+                parentId == "root" || parentId == "recent_added" || parentId == "recent_albums" || parentId == "all_albums" || parentId.startsWith("artist_") -> {
+                    val styleExtras = Bundle().apply {
+                        putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
+                        putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
+                    }
+                    LibraryParams.Builder().setExtras(styleExtras).build()
+                }
+                else -> params
             }
 
             return Futures.immediateFuture(
@@ -600,70 +745,57 @@ class PlaybackService : MediaLibraryService() {
             mediaItems: List<MediaItem>
         ): ListenableFuture<List<MediaItem>> {
             val resolvedItems = mutableListOf<MediaItem>()
+            val outputFolderUri = settingsManager.outputFolderUri
 
             for (mediaItem in mediaItems) {
-                if (mediaItem.mediaId.startsWith("album_")) {
-                    val albumId = mediaItem.mediaId.removePrefix("album_").toLongOrNull() ?: continue
-                    val tracks = libraryRepository.getTracksForAlbum(albumId, settingsManager.outputFolderUri).first
-
-                    for (track in tracks) {
-                        val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, track.id)
-                        val albumArtUri = if (track.albumId != -1L) ContentUris.withAppendedId(android.net.Uri.parse("content://media/external/audio/albumart"), track.albumId) else null
-
-                        val resolvedItem = MediaItem.Builder()
-                            .setMediaId("${track.id}")
-                            .setUri(uri)
-                            .setMediaMetadata(
-                                MediaMetadata.Builder()
-                                    .setTitle(track.title)
-                                    .setArtist(track.artist)
-                                    .setAlbumTitle(track.albumTitle)
-                                    .setTrackNumber(track.trackNumber)
-                                    .setArtworkUri(albumArtUri)
-                                    .setExtras(android.os.Bundle().apply {
-                                        putLong("track_duration_ms", track.durationMs)
-                                        putString("track_file_path", track.filePath)
-                                        putString("track_data_path", track.dataPath)
-                                    })
-                                    .build()
-                            )
-                            .build()
-                        resolvedItems.add(resolvedItem)
+                when {
+                    mediaItem.mediaId.startsWith("album_") -> {
+                        val albumId = mediaItem.mediaId.removePrefix("album_").toLongOrNull() ?: continue
+                        val tracks = libraryRepository.getTracksForAlbum(albumId, outputFolderUri).first
+                        tracks.forEach { track ->
+                            resolvedItems.add(AndroidAutoSearchHelper.buildPlayableTrackMediaItem(track))
+                        }
                     }
-                } else {
-                    val trackId = mediaItem.mediaId.toLongOrNull() ?: continue
-
-                    if (mediaItem.mediaMetadata.title != null) {
-                        // Fast path: metadata already populated by PlayerRepository.
-                        // Just reattach the URI — skip all database and SAF lookups.
-                        val uri = ContentUris.withAppendedId(
-                            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, trackId
+                    mediaItem.mediaId.startsWith("artist_") -> {
+                        val artistName = mediaItem.mediaId.removePrefix("artist_")
+                        val artist = libraryRepository.getLibrary(outputFolderUri).find { it.name == artistName }
+                        artist?.albums?.forEach { album ->
+                            val tracks = libraryRepository.getTracksForAlbum(album.id, outputFolderUri).first
+                            tracks.forEach { track ->
+                                resolvedItems.add(AndroidAutoSearchHelper.buildPlayableTrackMediaItem(track))
+                            }
+                        }
+                    }
+                    mediaItem.mediaId.isBlank() && mediaItem.requestMetadata.searchQuery != null -> {
+                        val artists = libraryRepository.getLibrary(outputFolderUri)
+                        val tracks = AndroidAutoSearchHelper.resolveVoiceSearchTracks(
+                            searchQuery = mediaItem.requestMetadata.searchQuery,
+                            extras = mediaItem.requestMetadata.extras,
+                            artists = artists,
+                            libraryRepository = libraryRepository,
+                            outputFolderUri = outputFolderUri
                         )
-                        // Fast path: metadata already populated. Reattach URI only.
-                        // buildUpon() preserves MediaMetadata including extras Bundle.
-                        resolvedItems.add(mediaItem.buildUpon().setUri(uri).build())
-                    } else {
-                        // Slow path: bare mediaId from Android Auto browsing.
-                        // Must look up metadata from the library.
-                        val foundTrack = libraryRepository.getTrack(trackId, settingsManager.outputFolderUri)
+                        tracks.forEach { track ->
+                            resolvedItems.add(AndroidAutoSearchHelper.buildPlayableTrackMediaItem(track))
+                        }
+                    }
+                    else -> {
+                        val trackId = mediaItem.mediaId.toLongOrNull() ?: continue
 
-                        if (foundTrack != null) {
-                            val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, trackId)
-                            val albumArtUri = if (foundTrack.albumId != -1L) ContentUris.withAppendedId(android.net.Uri.parse("content://media/external/audio/albumart"), foundTrack.albumId) else null
-                            val resolvedItem = MediaItem.Builder()
-                                .setMediaId(mediaItem.mediaId)
-                                .setUri(uri)
-                                .setMediaMetadata(
-                                    MediaMetadata.Builder()
-                                        .setTitle(foundTrack.title)
-                                        .setArtist(foundTrack.artist)
-                                        .setAlbumTitle(foundTrack.albumTitle)
-                                        .setTrackNumber(foundTrack.trackNumber)
-                                        .setArtworkUri(albumArtUri)
-                                        .build()
-                                )
-                                .build()
-                            resolvedItems.add(resolvedItem)
+                        if (mediaItem.mediaMetadata.title != null) {
+                            // Fast path: metadata already populated by PlayerRepository.
+                            // Just reattach the URI — skip all database and SAF lookups.
+                            val uri = ContentUris.withAppendedId(
+                                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, trackId
+                            )
+                            resolvedItems.add(mediaItem.buildUpon().setUri(uri).build())
+                        } else {
+                            // Slow path: bare mediaId from Android Auto browsing.
+                            // Must look up metadata from the library.
+                            val foundTrack = libraryRepository.getTrack(trackId, outputFolderUri)
+                            if (foundTrack != null) {
+                                resolvedItems.add(AndroidAutoSearchHelper.buildPlayableTrackMediaItem(foundTrack))
+                            }
                         }
                     }
                 }
@@ -678,6 +810,9 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         stopObservingSystemVolume()
+        pendingRecordJob?.cancel()
+        pendingRecordJob = null
+        attachSessionPlayerListener(null)
         activeProvider?.release()
         activeProvider = null
         serviceScope.cancel()  // stops the activeDevice collection coroutine

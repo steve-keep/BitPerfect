@@ -10,6 +10,11 @@ import com.bitperfect.app.ripping.paranoia.strategy.RecoveryContext
 import com.bitperfect.app.usb.DriveSpeed
 import com.bitperfect.core.utils.AppLogger
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.IOException
 
 internal const val CALIBRATION_SECTOR_BYTES = 2352
@@ -40,12 +45,14 @@ internal suspend fun readCalibrationPcmWithParanoia(
     chunkSize: Int = CALIBRATION_CHUNK_SIZE_SECTORS,
     overlapSize: Int = CALIBRATION_OVERLAP_SIZE_SECTORS,
     initialSpeed: DriveSpeed = DriveSpeed.SPEED_4X,
+    trailingSilenceSectors: Int = 0,
     setDriveSpeed: (DriveSpeed) -> Boolean = { true },
     readSectors: (lba: Int, sectorCount: Int) -> ByteArray?,
     isCancelled: () -> Boolean = { false },
     onProgress: (Float) -> Unit = {}
 ): CalibrationReadResult {
     require(sectorsToRead >= 0) { "sectorsToRead must be non-negative" }
+    require(trailingSilenceSectors in 0..sectorsToRead) { "trailingSilenceSectors must be within 0..sectorsToRead" }
     require(chunkSize > overlapSize) { "chunkSize must exceed overlapSize" }
 
     val fullPcm = ByteArray(sectorsToRead * CALIBRATION_SECTOR_BYTES)
@@ -55,9 +62,10 @@ internal suspend fun readCalibrationPcmWithParanoia(
 
     // Never issue SCSI READ CD at physical LBA <= 0 (e.g. Track 1 fallback on a 0-based drive);
     // pad leading LBA <= 0 headroom with digital silence just like RipManager.
-    val silenceSectors = if (readStartLba < 1) minOf(1 - readStartLba, sectorsToRead) else 0
+    val readableWindowSectors = sectorsToRead - trailingSilenceSectors
+    val silenceSectors = if (readStartLba < 1) minOf(1 - readStartLba, readableWindowSectors) else 0
     val physicalStartLba = readStartLba + silenceSectors
-    val physicalSectorsToRead = sectorsToRead - silenceSectors
+    val physicalSectorsToRead = readableWindowSectors - silenceSectors
     var writeOffsetBytes = silenceSectors * CALIBRATION_SECTOR_BYTES
 
     var currentSpeed = initialSpeed
@@ -182,7 +190,7 @@ internal suspend fun readCalibrationPcmWithParanoia(
 
             val committed = overlapVerifier.commitVerifiedAudio(pChunk, isFinal = false)
             if (committed.isNotEmpty()) {
-                val copyLen = minOf(committed.size, fullPcm.size - writeOffsetBytes)
+                val copyLen = minOf(committed.size, readableWindowSectors * CALIBRATION_SECTOR_BYTES - writeOffsetBytes)
                 System.arraycopy(committed, 0, fullPcm, writeOffsetBytes, copyLen)
                 writeOffsetBytes += copyLen
             }
@@ -200,7 +208,7 @@ internal suspend fun readCalibrationPcmWithParanoia(
         if (isFinalChunk) {
             val finalCommitted = overlapVerifier.commitVerifiedAudio(pendingChunk!!, isFinal = true)
             if (finalCommitted.isNotEmpty()) {
-                val copyLen = minOf(finalCommitted.size, fullPcm.size - writeOffsetBytes)
+                val copyLen = minOf(finalCommitted.size, readableWindowSectors * CALIBRATION_SECTOR_BYTES - writeOffsetBytes)
                 System.arraycopy(finalCommitted, 0, fullPcm, writeOffsetBytes, copyLen)
                 writeOffsetBytes += copyLen
             }
@@ -213,7 +221,7 @@ internal suspend fun readCalibrationPcmWithParanoia(
         val now = System.currentTimeMillis()
         if (now - lastProgressMs >= 100L || sectorsRead >= physicalSectorsToRead) {
             lastProgressMs = now
-            onProgress(((sectorsRead + silenceSectors).toFloat() / sectorsToRead.toFloat()).coerceIn(0f, 1f))
+            onProgress(((sectorsRead + silenceSectors).toFloat() / physicalSectorsToRead.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f))
         }
     }
 
@@ -221,8 +229,9 @@ internal suspend fun readCalibrationPcmWithParanoia(
         throw CancellationException("Calibration read cancelled")
     }
 
-    if (writeOffsetBytes != fullPcm.size) {
-        throw IOException("Incomplete calibration read: got $writeOffsetBytes of ${fullPcm.size} bytes")
+    val expectedBytesWritten = readableWindowSectors * CALIBRATION_SECTOR_BYTES
+    if (writeOffsetBytes != expectedBytesWritten) {
+        throw IOException("Incomplete calibration read: got $writeOffsetBytes of $expectedBytesWritten bytes")
     }
 
     return CalibrationReadResult(
@@ -325,9 +334,102 @@ internal fun scanAccurateRipV1Offsets(
     )
 }
 
+internal fun isOffsetInBufferBounds(
+    offset: Int,
+    actualPreSectors: Int,
+    totalSamples: Long,
+    totalBufferSamples: Long
+): Boolean {
+    val requiredPreSectors = (-offset + 587) / 588
+    if (offset < 0 && requiredPreSectors > actualPreSectors) return false
+    val startSample = actualPreSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR.toLong() + offset.toLong()
+    return startSample >= 0L && startSample + totalSamples <= totalBufferSamples
+}
+
 /**
- * Fallback zero-copy AccurateRip v2 offset scanner used only when all database entries for
- * the selected track have `crcV1 == 0` and valid non-zero `crcV2`.
+ * Computes AccurateRip V2 checksums for a contiguous range of valid offsets `[minOffset..maxOffset]`
+ * using L1-cache-sized pre-decoded Long tiles so every sample byte-decode is shared across
+ * the whole batch. Returns a map of `offset -> v2Checksum`.
+ */
+internal fun computeAccurateRipV2Batch(
+    fullPcm: ByteArray,
+    totalSectors: Int,
+    actualPreSectors: Int,
+    minOffset: Int,
+    maxOffset: Int,
+    isFirstTrack: Boolean,
+    isLastTrack: Boolean,
+    isActive: () -> Boolean = { true }
+): Map<Int, Long> {
+    if (minOffset > maxOffset) return emptyMap()
+
+    val totalSamples = totalSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR.toLong()
+    val totalBufferSamples = (fullPcm.size / 4).toLong()
+    val validOffsets = (minOffset..maxOffset).filter {
+        isOffsetInBufferBounds(it, actualPreSectors, totalSamples, totalBufferSamples)
+    }
+    if (validOffsets.isEmpty()) return emptyMap()
+
+    val skipStart = if (isFirstTrack) 2940L else 0L
+    val skipEnd = if (isLastTrack) 2940L else 0L
+    val a = skipStart + 1L
+    val b = totalSamples - skipEnd
+
+    val count = validOffsets.size
+    val sums = LongArray(count)
+    if (b >= a) {
+        val batchMin = validOffsets.first()
+        val batchMax = validOffsets.last()
+        val span = batchMax - batchMin
+        val tileSamples = 4096
+        val tile = LongArray(tileSamples + span)
+        val baseSample = actualPreSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR.toLong()
+
+        var pStart = a
+        while (pStart <= b) {
+            if (!isActive()) break
+            val pEnd = minOf(b, pStart + tileSamples - 1L)
+            val tileLen = (pEnd - pStart + 1L).toInt()
+            val decodeLen = tileLen + span
+            val tileBaseSampleIdx = (baseSample + batchMin.toLong() + pStart - 1L).toInt()
+
+            var byteIdx = tileBaseSampleIdx shl 2
+            var d = 0
+            while (d < decodeLen) {
+                val v = ((fullPcm[byteIdx].toLong() and 0xFFL) or
+                    ((fullPcm[byteIdx + 1].toLong() and 0xFFL) shl 8) or
+                    ((fullPcm[byteIdx + 2].toLong() and 0xFFL) shl 16) or
+                    ((fullPcm[byteIdx + 3].toLong() and 0xFFL) shl 24))
+                tile[d] = v
+                byteIdx += 4
+                d++
+            }
+
+            for (k in 0 until count) {
+                val shift = validOffsets[k] - batchMin
+                var acc = sums[k]
+                var i = 0
+                while (i < tileLen) {
+                    val prod = tile[i + shift] * (pStart + i.toLong())
+                    acc = (acc + (prod and 0xFFFFFFFFL) + ((prod ushr 32) and 0xFFFFFFFFL)) and 0xFFFFFFFFL
+                    i++
+                }
+                sums[k] = acc
+            }
+
+            pStart = pEnd + 1L
+        }
+    }
+
+    val result = LinkedHashMap<Int, Long>(count)
+    for (k in 0 until count) {
+        result[validOffsets[k]] = sums[k] and 0xFFFFFFFFL
+    }
+    return result
+}
+
+/**
+ * Exhaustive tiled AccurateRip v2 offset scanner across `[-maxOffsetSamples..+maxOffsetSamples]`.
  */
 internal fun scanAccurateRipV2Offsets(
     fullPcm: ByteArray,
@@ -340,61 +442,196 @@ internal fun scanAccurateRipV2Offsets(
     isActive: () -> Boolean = { true },
     onProgress: (offset: Int, fraction: Float) -> Unit = { _, _ -> }
 ): CalibrationOffsetScanResult {
-    val totalSamples = totalSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR.toLong()
-    val totalBufferSamples = (fullPcm.size / 4).toLong()
-    val skipStart = if (isFirstTrack) 2940L else 0L
-    val skipEnd = if (isLastTrack) 2940L else 0L
-    val a = skipStart + 1L
-    val b = totalSamples - skipEnd
-
     val matchingOffsets = mutableSetOf<Int>()
     val sampledChecksums = mutableListOf<String>()
     var lastUpdateMs = System.currentTimeMillis()
+    val batchWidth = 32
+    val totalRange = (2 * maxOffsetSamples).coerceAtLeast(1)
 
-    for (offset in -maxOffsetSamples..maxOffsetSamples) {
-        if (!isActive()) break
-
-        val requiredPreSectors = (-offset + 587) / 588
-        if (offset < 0 && requiredPreSectors > actualPreSectors) continue
-
-        val startSample = actualPreSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR.toLong() + offset.toLong()
-        if (startSample < 0L || startSample + totalSamples > totalBufferSamples) continue
+    var start = -maxOffsetSamples
+    while (start <= maxOffsetSamples && isActive()) {
+        val end = minOf(maxOffsetSamples, start + batchWidth - 1)
+        val batchResults = computeAccurateRipV2Batch(
+            fullPcm = fullPcm,
+            totalSectors = totalSectors,
+            actualPreSectors = actualPreSectors,
+            minOffset = start,
+            maxOffset = end,
+            isFirstTrack = isFirstTrack,
+            isLastTrack = isLastTrack,
+            isActive = isActive
+        )
 
         val now = System.currentTimeMillis()
         if (now - lastUpdateMs > 100L) {
-            onProgress(offset, (offset + maxOffsetSamples) / (2f * maxOffsetSamples))
+            onProgress(start, (start + maxOffsetSamples).toFloat() / totalRange.toFloat())
             lastUpdateMs = now
         }
 
-        var partialV2 = 0L
-        if (b >= a) {
-            var p = a
-            while (p <= b) {
-                val sampleIdx = (startSample + p - 1L).toInt()
-                val sampleVal = readUInt32LE(fullPcm, sampleIdx).toLong() and 0xFFFFFFFFL
-                val prod = sampleVal * p
-                val lo = prod and 0xFFFFFFFFL
-                val hi = (prod ushr 32) and 0xFFFFFFFFL
-                partialV2 = (partialV2 + hi + lo) and 0xFFFFFFFFL
-                p++
+        for ((offset, checksum) in batchResults) {
+            if (offset % 100 == 0) {
+                val sign = if (offset >= 0) "+" else ""
+                sampledChecksums.add("offset $sign$offset → 0x${checksum.toString(16).uppercase().padStart(8, '0')} [V2]")
+            }
+            if (checksum in expectedV2Checksums) {
+                matchingOffsets.add(offset)
             }
         }
-        val checksum = partialV2 and 0xFFFFFFFFL
 
-        if (offset % 100 == 0) {
-            val sign = if (offset >= 0) "+" else ""
-            sampledChecksums.add("offset $sign$offset → 0x${checksum.toString(16).uppercase().padStart(8, '0')} [V2]")
-        }
-
-        if (checksum in expectedV2Checksums) {
-            matchingOffsets.add(offset)
-        }
+        start = end + 1
     }
 
     return CalibrationOffsetScanResult(
         matchingOffsets = matchingOffsets,
         sampledChecksums = sampledChecksums
     )
+}
+
+/**
+ * High-speed concurrent AccurateRip v2 offset scanner for production calibration.
+ *
+ * Checks [priorityOffsets] (e.g. candidate offsets from earlier calibration steps) first,
+ * then searches outward from `0` in concentric bands (`±150`, `±1500`, `±maxOffsetSamples`)
+ * across worker coroutines. Stops as soon as a band finds at least one match so typical
+ * drives (e.g. +6, +48, +102, +667) resolve in ~0.1–5s instead of scanning all 6,001 offsets.
+ */
+internal suspend fun scanAccurateRipV2OffsetsConcurrent(
+    fullPcm: ByteArray,
+    totalSectors: Int,
+    actualPreSectors: Int,
+    expectedV2Checksums: Set<Long>,
+    isFirstTrack: Boolean,
+    isLastTrack: Boolean,
+    maxOffsetSamples: Int = 3000,
+    priorityOffsets: Collection<Int> = emptyList(),
+    dispatcher: CoroutineDispatcher = Dispatchers.Default,
+    isActive: () -> Boolean = { true },
+    onProgress: (offset: Int, fraction: Float) -> Unit = { _, _ -> }
+): CalibrationOffsetScanResult = withContext(dispatcher) {
+    val totalSamples = totalSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR.toLong()
+    val totalBufferSamples = (fullPcm.size / 4).toLong()
+    val matchingOffsets = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
+    val sampledMap = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+    val checkedOffsets = java.util.Collections.synchronizedSet(mutableSetOf<Int>())
+
+    suspend fun scanContiguousRangeList(ranges: List<IntRange>, progressBase: Float, progressSpan: Float) {
+        val batchWidth = 24
+        val batches = mutableListOf<IntRange>()
+        for (r in ranges) {
+            val clampedStart = maxOf(-maxOffsetSamples, r.first)
+            val clampedEnd = minOf(maxOffsetSamples, r.last)
+            if (clampedStart > clampedEnd) continue
+            var s = clampedStart
+            while (s <= clampedEnd) {
+                val e = minOf(clampedEnd, s + batchWidth - 1)
+                batches.add(s..e)
+                s = e + 1
+            }
+        }
+        if (batches.isEmpty()) return
+
+        val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 6)
+        val nextBatchIdx = java.util.concurrent.atomic.AtomicInteger(0)
+        val completedBatches = java.util.concurrent.atomic.AtomicInteger(0)
+        val lastProgressMs = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+
+        coroutineScope {
+            val jobs = List(workers) {
+                launch {
+                    while (isActive()) {
+                        val idx = nextBatchIdx.getAndIncrement()
+                        if (idx >= batches.size) break
+                        val batch = batches[idx]
+                        val res = computeAccurateRipV2Batch(
+                            fullPcm = fullPcm,
+                            totalSectors = totalSectors,
+                            actualPreSectors = actualPreSectors,
+                            minOffset = batch.first,
+                            maxOffset = batch.last,
+                            isFirstTrack = isFirstTrack,
+                            isLastTrack = isLastTrack,
+                            isActive = isActive
+                        )
+                        for ((offset, crc) in res) {
+                            checkedOffsets.add(offset)
+                            if (offset % 100 == 0) sampledMap[offset] = crc
+                            if (crc in expectedV2Checksums) {
+                                matchingOffsets.add(offset)
+                            }
+                        }
+                        val done = completedBatches.incrementAndGet()
+                        val now = System.currentTimeMillis()
+                        val prev = lastProgressMs.get()
+                        if (now - prev > 120L && lastProgressMs.compareAndSet(prev, now)) {
+                            onProgress(batch.first, progressBase + progressSpan * (done.toFloat() / batches.size.toFloat()))
+                        }
+                    }
+                }
+            }
+            jobs.forEach { it.join() }
+        }
+    }
+
+    // 1. Check priority offsets from previous steps first (nearly instant)
+    val validPrior = priorityOffsets
+        .filter { it in -maxOffsetSamples..maxOffsetSamples }
+        .filter { isOffsetInBufferBounds(it, actualPreSectors, totalSamples, totalBufferSamples) }
+        .distinct()
+    if (validPrior.isNotEmpty() && isActive()) {
+        for (off in validPrior) {
+            if (!isActive()) break
+            val res = computeAccurateRipV2Batch(
+                fullPcm = fullPcm,
+                totalSectors = totalSectors,
+                actualPreSectors = actualPreSectors,
+                minOffset = off,
+                maxOffset = off,
+                isFirstTrack = isFirstTrack,
+                isLastTrack = isLastTrack,
+                isActive = isActive
+            )
+            res[off]?.let { crc ->
+                checkedOffsets.add(off)
+                if (off % 100 == 0) sampledMap[off] = crc
+                if (crc in expectedV2Checksums) matchingOffsets.add(off)
+            }
+        }
+        if (matchingOffsets.isNotEmpty()) {
+            onProgress(matchingOffsets.first(), 1f)
+            val sampled = sampledMap.entries.sortedBy { it.key }.map { (o, c) ->
+                val sign = if (o >= 0) "+" else ""
+                "offset $sign$o → 0x${c.toString(16).uppercase().padStart(8, '0')} [V2]"
+            }
+            return@withContext CalibrationOffsetScanResult(matchingOffsets.toSet(), sampled)
+        }
+    }
+
+    // 2. Concentric bands around 0
+    val band1Limit = minOf(150, maxOffsetSamples)
+    scanContiguousRangeList(listOf(-band1Limit..band1Limit), 0.0f, 0.2f)
+
+    if (matchingOffsets.isEmpty() && maxOffsetSamples > band1Limit && isActive()) {
+        val band2Limit = minOf(1500, maxOffsetSamples)
+        scanContiguousRangeList(
+            listOf(-band2Limit..-(band1Limit + 1), (band1Limit + 1)..band2Limit),
+            0.2f,
+            0.4f
+        )
+    }
+
+    if (matchingOffsets.isEmpty() && maxOffsetSamples > 1500 && isActive()) {
+        scanContiguousRangeList(
+            listOf(-maxOffsetSamples..-1501, 1501..maxOffsetSamples),
+            0.6f,
+            0.4f
+        )
+    }
+
+    val sampled = sampledMap.entries.sortedBy { it.key }.map { (o, c) ->
+        val sign = if (o >= 0) "+" else ""
+        "offset $sign$o → 0x${c.toString(16).uppercase().padStart(8, '0')} [V2]"
+    }
+    CalibrationOffsetScanResult(matchingOffsets.toSet(), sampled)
 }
 
 private fun readUInt32LE(pcm: ByteArray, sampleIndex: Int): UInt {

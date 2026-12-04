@@ -767,6 +767,95 @@ open class LibraryRepository(private val context: Context) {
         return null
     }
 
+    open fun searchTracks(
+        query: String,
+        outputFolderUriString: String?,
+        limit: Int = 25
+    ): List<TrackInfo> {
+        val tokens = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty() || limit <= 0 || outputFolderUriString.isNullOrBlank()) {
+            return emptyList()
+        }
+
+        val relativePath = getRelativePathFromUri(outputFolderUriString) ?: return emptyList()
+        val firstTokenLike = "%${escapeSqlLike(tokens.first())}%"
+
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.TRACK,
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.ALBUM_ID,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.ALBUM,
+            MediaStore.Audio.Media.DATA
+        )
+
+        val selection = "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ? ESCAPE '\\' AND (" +
+            "${MediaStore.Audio.Media.TITLE} LIKE ? ESCAPE '\\' OR " +
+            "${MediaStore.Audio.Media.ARTIST} LIKE ? ESCAPE '\\' OR " +
+            "${MediaStore.Audio.Media.ALBUM} LIKE ? ESCAPE '\\')"
+        val selectionArgs = arrayOf(
+            "${escapeSqlLike(relativePath)}/%",
+            firstTokenLike,
+            firstTokenLike,
+            firstTokenLike
+        )
+        val sortOrder = "${MediaStore.Audio.Media.TITLE} ASC"
+
+        val tracks = mutableListOf<TrackInfo>()
+        context.contentResolver.query(
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            selectionArgs,
+            sortOrder
+        )?.use { cursor ->
+            val idCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+            val titleCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+            val trackCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TRACK)
+            val durationCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+            val albumIdCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM_ID)
+            val artistCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+            val albumCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+            val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
+
+            while (cursor.moveToNext()) {
+                val id = cursor.getLong(idCol)
+                val title = cursor.getString(titleCol) ?: "Unknown Track"
+                val rawTrackNumber = cursor.getInt(trackCol)
+                val durationMs = cursor.getLong(durationCol)
+                val albumId = cursor.getLong(albumIdCol)
+                val artist = cursor.getString(artistCol) ?: "Unknown Artist"
+                val albumTitle = cursor.getString(albumCol) ?: "Unknown Album"
+                val dataPath = cursor.getString(dataCol)
+
+                val searchable = "${title.lowercase()} ${artist.lowercase()} ${albumTitle.lowercase()}"
+                if (tokens.all { searchable.contains(it) }) {
+                    val baseTrackNumber = if (rawTrackNumber >= 1000) rawTrackNumber % 1000 else rawTrackNumber
+                    val discNumber = if (rawTrackNumber >= 1000) rawTrackNumber / 1000 else 1
+                    tracks.add(
+                        TrackInfo(
+                            id = id,
+                            title = title,
+                            artist = artist,
+                            albumTitle = albumTitle,
+                            durationMs = durationMs,
+                            trackNumber = baseTrackNumber,
+                            filePath = dataPath,
+                            dataPath = dataPath,
+                            albumId = albumId,
+                            discNumber = discNumber,
+                            isAccurateRipVerified = false
+                        )
+                    )
+                    if (tracks.size >= limit) break
+                }
+            }
+        }
+        return tracks
+    }
+
     suspend fun mergeArtistData(
         outputFolderUriString: String?,
         artistName: String,

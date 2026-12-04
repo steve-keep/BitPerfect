@@ -44,7 +44,10 @@ jobs:
         id: version
         run: |
           VERSION_NAME="1.0.${{ github.run_number }}"
-          VERSION_CODE=${{ github.run_number }}
+          VERSION_CODE=$(( ($(date +%s) - 1767225600) / 60 ))
+          if [ "$VERSION_CODE" -lt 10000 ]; then
+            VERSION_CODE=10000
+          fi
           echo "version_name=$VERSION_NAME" >> $GITHUB_OUTPUT
           echo "version_code=$VERSION_CODE" >> $GITHUB_OUTPUT
 
@@ -52,6 +55,9 @@ jobs:
         run: |
           if [ -f debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > debug.keystore
+          else
+            echo "::error::debug.keystore.base64 not found; cannot sign consistently for upgrades"
+            exit 1
           fi
 
       - name: Build Debug APK

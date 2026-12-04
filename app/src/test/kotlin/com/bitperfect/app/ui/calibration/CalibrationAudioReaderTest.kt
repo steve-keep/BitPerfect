@@ -257,6 +257,119 @@ class CalibrationAudioReaderTest {
     }
 
     @Test
+    fun `readCalibrationPcmWithParanoia pads trailingSilenceSectors without reading past lead-out`() = runBlocking {
+        val readStartLba = 100
+        val totalPhysicalSectors = 26
+        val trailingSilenceSectors = 6
+        val totalRequestedBufferSectors = totalPhysicalSectors + trailingSilenceSectors
+        val truePhysicalPcm = buildDeterministicDiscPcm(totalPhysicalSectors, readStartLba)
+        val seenRanges = mutableListOf<Pair<Int, Int>>()
+
+        val result = readCalibrationPcmWithParanoia(
+            readStartLba = readStartLba,
+            sectorsToRead = totalRequestedBufferSectors,
+            trailingSilenceSectors = trailingSilenceSectors,
+            readSectors = { lba, count ->
+                seenRanges.add(lba to count)
+                assertTrue(
+                    "Read past physical end: lba=$lba count=$count",
+                    lba + count <= readStartLba + totalPhysicalSectors
+                )
+                sliceSectors(truePhysicalPcm, readStartLba, lba, count)
+            }
+        )
+
+        assertTrue(seenRanges.isNotEmpty())
+        assertEquals(totalRequestedBufferSectors * CALIBRATION_SECTOR_BYTES, result.pcm.size)
+        val readPart = result.pcm.copyOfRange(0, totalPhysicalSectors * CALIBRATION_SECTOR_BYTES)
+        assertArrayEquals(truePhysicalPcm, readPart)
+        val trailingPart = result.pcm.copyOfRange(totalPhysicalSectors * CALIBRATION_SECTOR_BYTES, result.pcm.size)
+        assertTrue(trailingPart.all { it == 0.toByte() })
+    }
+
+    @Test
+    fun `scanAccurateRipV2Offsets and concurrent scanner match ChecksumAccumulator across track flags and bands`() = runBlocking {
+        val totalSectors = 22
+        val actualPreSectors = 6
+        val fullPcm = buildDeterministicDiscPcm(actualPreSectors + totalSectors + 6, startLba = 2000)
+
+        fun expectedV2WithAccumulator(
+            offsetSamples: Int,
+            isFirst: Boolean,
+            isLast: Boolean
+        ): Long {
+            val startByte = actualPreSectors * CALIBRATION_SECTOR_BYTES + offsetSamples * 4
+            val slice = fullPcm.copyOfRange(startByte, startByte + totalSectors * CALIBRATION_SECTOR_BYTES)
+            val acc = com.bitperfect.app.usb.ChecksumAccumulator(
+                totalSamples = totalSectors.toLong() * CALIBRATION_SAMPLES_PER_SECTOR,
+                isFirstTrack = isFirst,
+                isLastTrack = isLast
+            )
+            acc.accumulate(slice)
+            return acc.finalise().second
+        }
+
+        // Check middle, first, and last tracks with exhaustive V2 scanner + concurrent band 1/2/3 scanner
+        val testCases = listOf(
+            Triple(6, false, false),
+            Triple(-6, true, false),
+            Triple(48, false, true),
+            Triple(667, false, false),
+            Triple(-1800, false, false),
+            Triple(1800, false, false)
+        )
+
+        for ((plantedOffset, isFirst, isLast) in testCases) {
+            val expectedV2 = expectedV2WithAccumulator(plantedOffset, isFirst, isLast)
+
+            val concurrentResult = scanAccurateRipV2OffsetsConcurrent(
+                fullPcm = fullPcm,
+                totalSectors = totalSectors,
+                actualPreSectors = actualPreSectors,
+                expectedV2Checksums = setOf(expectedV2),
+                isFirstTrack = isFirst,
+                isLastTrack = isLast,
+                maxOffsetSamples = 2000
+            )
+            assertTrue(
+                "Concurrent V2 scanner missed offset=$plantedOffset (first=$isFirst, last=$isLast): ${concurrentResult.matchingOffsets}",
+                plantedOffset in concurrentResult.matchingOffsets
+            )
+
+            if (kotlin.math.abs(plantedOffset) <= 700) {
+                val exhaustiveResult = scanAccurateRipV2Offsets(
+                    fullPcm = fullPcm,
+                    totalSectors = totalSectors,
+                    actualPreSectors = actualPreSectors,
+                    expectedV2Checksums = setOf(expectedV2),
+                    isFirstTrack = isFirst,
+                    isLastTrack = isLast,
+                    maxOffsetSamples = 700
+                )
+                assertTrue(
+                    "Exhaustive V2 scanner missed offset=$plantedOffset",
+                    plantedOffset in exhaustiveResult.matchingOffsets
+                )
+            }
+        }
+
+        // Priority offset fast-path test (including > band1 range resolved cleanly)
+        val priorityTarget = 1850
+        val priorityExpected = expectedV2WithAccumulator(priorityTarget, false, false)
+        val priorityResult = scanAccurateRipV2OffsetsConcurrent(
+            fullPcm = fullPcm,
+            totalSectors = totalSectors,
+            actualPreSectors = actualPreSectors,
+            expectedV2Checksums = setOf(priorityExpected),
+            isFirstTrack = false,
+            isLastTrack = false,
+            maxOffsetSamples = 2000,
+            priorityOffsets = listOf(priorityTarget, 6)
+        )
+        assertEquals(setOf(priorityTarget), priorityResult.matchingOffsets)
+    }
+
+    @Test
     fun `scanAccurateRipV2Offsets recovers planted offset when only V2 checksum exists`() {
         val totalSectors = 10
         val actualPreSectors = 6

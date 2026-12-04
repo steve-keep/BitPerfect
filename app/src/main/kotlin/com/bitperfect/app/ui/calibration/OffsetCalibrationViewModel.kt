@@ -161,157 +161,234 @@ class OffsetCalibrationViewModel(
                 lastConnectedDriveInfo = driveStatus.info
                 val toc: DiscToc = driveStatus.toc ?: throw IllegalStateException("TOC not available")
 
-                // Prefer Track 2: it has no isFirstTrack exclusion window and its native LBA
-                // is well above 0, giving full ±MAX_OFFSET_SAMPLES headroom in both directions.
-                // Fall back to Track 1 only if the disc has fewer than 2 tracks.
-                val useTrack2 = toc.tracks.size >= 2
-                val trackIndex = if (useTrack2) 1 else 0   // 0-based index into toc.tracks
-                val arTrackNumber = trackIndex + 1   // AccurateRip track numbers are 1-based
-                var expectedChecksums: List<com.bitperfect.core.services.AccurateRipTrackMetadata>? = null
-                var allChecksums: List<com.bitperfect.core.services.AccurateRipDiscPressing> = emptyList()
-
-                withContext(ioDispatcher) {
-                    allChecksums = accurateRipService.getExpectedChecksums(toc)
-                    expectedChecksums = allChecksums.mapNotNull { it.tracks[arTrackNumber] }.distinct()
+                // Build candidate track indices in priority order:
+                // 1. Track 2 (index 1): no isFirstTrack exclusion, full ±3000 headroom
+                // 2. Other middle tracks (index 2..N-2)
+                // 3. Track 1 (index 0) and finally last track (index N-1)
+                val candidateTrackIndices = buildList {
+                    if (toc.tracks.size >= 2) add(1)
+                    for (idx in 2 until toc.tracks.size - 1) add(idx)
+                    if (toc.tracks.isNotEmpty() && 0 !in this) add(0)
+                    if (toc.tracks.size >= 2 && (toc.tracks.size - 1) !in this) add(toc.tracks.size - 1)
                 }
 
-                // If Track 2 has no AR entry for this pressing, fall back to Track 1.
-                // This can happen on discs where only the first track was submitted.
-                val (resolvedTrackIndex, resolvedArTrackNumber) = if (expectedChecksums.isNullOrEmpty() && useTrack2) {
-                    expectedChecksums = allChecksums.mapNotNull { it.tracks[1] }.distinct()
-                    Pair(0, 1)
-                } else {
-                    Pair(trackIndex, arTrackNumber)
+                val allChecksums = withContext(ioDispatcher) {
+                    accurateRipService.getExpectedChecksums(toc)
                 }
 
-                if (expectedChecksums.isNullOrEmpty()) {
-                    throw IllegalStateException("No AccurateRip checksums found for track $resolvedArTrackNumber")
-                }
+                data class EligibleTrack(
+                    val trackIndex: Int,
+                    val arTrackNumber: Int,
+                    val rawChecksums: List<com.bitperfect.core.services.AccurateRipTrackMetadata>,
+                    val validV1: List<com.bitperfect.core.services.AccurateRipTrackMetadata>,
+                    val validV2: List<com.bitperfect.core.services.AccurateRipTrackMetadata>
+                )
 
-                // Strip placeholder entries (checksum=0, confidence=0) that AccurateRip inserts for
-                // unverified submissions. Matching against these produces false positives because the
-                // inter-track gap before the scan window is silence, which also checksums to 0x00000000.
-                val validV1Checksums = expectedChecksums!!.filter { it.crcV1 != 0L && it.confidence > 0 }
-                val validV2OnlyChecksums = if (validV1Checksums.isEmpty()) {
-                    expectedChecksums!!.filter { (it.crcV2 ?: 0L) != 0L && it.confidence > 0 }
-                } else {
-                    emptyList()
-                }
-                val useV2Fallback = validV1Checksums.isEmpty() && validV2OnlyChecksums.isNotEmpty()
-                val validChecksums = if (useV2Fallback) validV2OnlyChecksums else validV1Checksums
-
-                if (validChecksums.isEmpty()) {
-                    throw IllegalStateException(
-                        "No valid AccurateRip checksums for track $resolvedArTrackNumber " +
-                        "(all ${expectedChecksums!!.size} entries are zero-confidence placeholders)"
+                val eligibleTracks = candidateTrackIndices.mapNotNull { idx ->
+                    val arNum = idx + 1 // AccurateRip track numbers are 1-based positional indices
+                    val raw = allChecksums.mapNotNull { it.tracks[arNum] }.distinct()
+                    if (raw.isEmpty()) return@mapNotNull null
+                    // Strip placeholder entries (checksum=0 or confidence=0).
+                    // Modern V2-only pressings legitimately set crcV1=0 and carry a non-zero crcV2;
+                    // filter V1 and V2 independently so V2-only pressings are never dropped when
+                    // V1 entries are also present in the same .bin file.
+                    val validV1 = raw.filter { it.crcV1 != 0L && it.confidence > 0 }
+                    val validV2 = raw.filter { (it.crcV2 ?: 0L) != 0L && it.confidence > 0 }
+                    if (validV1.isEmpty() && validV2.isEmpty()) return@mapNotNull null
+                    EligibleTrack(
+                        trackIndex = idx,
+                        arTrackNumber = arNum,
+                        rawChecksums = raw,
+                        validV1 = validV1,
+                        validV2 = validV2
                     )
                 }
 
-                val resolvedTrack = toc.tracks[resolvedTrackIndex]
-                val resolvedNextLba = if (resolvedTrackIndex + 1 < toc.tracks.size)
-                    toc.tracks[resolvedTrackIndex + 1].lba else toc.effectiveAudioLeadOutLba
-                val totalSectors = resolvedNextLba - resolvedTrack.lba
-                val nativeTrackStart = resolvedTrack.lba   // normalised LBA (pregap-adjusted, 150-based)
-
-                val MAX_OFFSET_SAMPLES  = 3000
-                val MAX_OFFSET_SECTORS  = (MAX_OFFSET_SAMPLES + 587) / 588   // = 6, ceiling division
-                val sectorsToRead       = MAX_OFFSET_SECTORS + totalSectors + MAX_OFFSET_SECTORS
-
-                // Compute headroom in normalised space — this is purely about how many pre-track
-                // sectors exist on the disc, independent of how the drive numbers its LBAs.
-                val normalisedReadStart = maxOf(0, nativeTrackStart - MAX_OFFSET_SECTORS)
-                val actualPreSectors    = nativeTrackStart - normalisedReadStart   // 0..MAX_OFFSET_SECTORS
-
-                // Convert to the physical LBA the drive expects, the same way RipManager does.
-                // pregapOffset is subtracted to undo the normalisation stored in DiscToc.
-                // On a 150-based drive pregapOffset=0 (no-op). On a 0-based drive pregapOffset=150.
-                val readStartLba = normalisedReadStart - toc.pregapOffset
-
-                val readResult = readTrackPcm(readStartLba, sectorsToRead) { fraction ->
-                    updateStepState(
-                        stepIndex,
-                        CalibrationStepState.Scanning(fraction, "Reading audio data...")
-                    )
-                }
-
-                val scanResult = withContext(defaultDispatcher) {
-                    if (useV2Fallback) {
-                        val expectedV2 = validChecksums.mapNotNull { it.crcV2 }.toSet()
-                        scanAccurateRipV2Offsets(
-                            fullPcm = readResult.pcm,
-                            totalSectors = totalSectors,
-                            actualPreSectors = actualPreSectors,
-                            expectedV2Checksums = expectedV2,
-                            isFirstTrack = (resolvedTrackIndex == 0),
-                            isLastTrack = (resolvedTrackIndex == toc.tracks.size - 1),
-                            maxOffsetSamples = MAX_OFFSET_SAMPLES,
-                            isActive = { isActive },
-                            onProgress = { offset, fraction ->
-                                updateStepState(
-                                    stepIndex,
-                                    CalibrationStepState.Scanning(fraction, "Verifying offset $offset...")
-                                )
-                            }
-                        )
+                if (eligibleTracks.isEmpty()) {
+                    val primaryArTrack = (candidateTrackIndices.firstOrNull() ?: 0) + 1
+                    val rawPrimary = allChecksums.mapNotNull { it.tracks[primaryArTrack] }.distinct()
+                    if (rawPrimary.isEmpty()) {
+                        throw IllegalStateException("No AccurateRip checksums found for track $primaryArTrack")
                     } else {
-                        val expectedV1 = validChecksums.map { it.crcV1 }.toSet()
-                        scanAccurateRipV1Offsets(
-                            fullPcm = readResult.pcm,
-                            totalSectors = totalSectors,
-                            actualPreSectors = actualPreSectors,
-                            expectedV1Checksums = expectedV1,
-                            isFirstTrack = (resolvedTrackIndex == 0),
-                            isLastTrack = (resolvedTrackIndex == toc.tracks.size - 1),
-                            maxOffsetSamples = MAX_OFFSET_SAMPLES,
-                            isActive = { isActive },
-                            onProgress = { offset, fraction ->
-                                updateStepState(
-                                    stepIndex,
-                                    CalibrationStepState.Scanning(fraction, "Verifying offset $offset...")
-                                )
-                            }
+                        throw IllegalStateException(
+                            "No valid AccurateRip checksums for track $primaryArTrack " +
+                            "(all ${rawPrimary.size} entries are zero-confidence placeholders)"
                         )
                     }
                 }
 
+                val MAX_OFFSET_SAMPLES = 3000
+                val MAX_OFFSET_SECTORS = (MAX_OFFSET_SAMPLES + 587) / 588 // = 6, ceiling division
                 val discIdUrl = try { accurateRipService.getAccurateRipUrl(toc) } catch (e: Exception) { "Unknown" }
+                val priorityOffsets = _uiState.value.candidateSets.flatten().distinct()
 
-                val stepDebugInfo = CalibrationDebugInfo(
-                    discId               = discIdUrl,
-                    trackUsed            = resolvedTrackIndex + 1,
-                    arTrackNumber        = resolvedArTrackNumber,
-                    nativeTrackStart     = nativeTrackStart,
-                    normalisedReadStart  = normalisedReadStart,
-                    physicalReadStartLba = readStartLba,
-                    actualPreSectors     = actualPreSectors,
-                    sectorsToRead        = sectorsToRead,
-                    totalSectors         = totalSectors,
-                    expectedChecksums    = buildList {
-                        addAll(validChecksums.map {
-                            val crc = if (useV2Fallback) (it.crcV2 ?: 0L) else it.crcV1
-                            val v2Tag = if (useV2Fallback) " [V2]" else ""
-                            "0x${crc.toString(16).uppercase().padStart(8, '0')}$v2Tag (conf ${it.confidence})"
-                        })
-                        val filteredCount = expectedChecksums!!.size - validChecksums.size
-                        if (filteredCount > 0) add("[$filteredCount zero-confidence placeholder(s) filtered]")
-                    },
-                    sampledComputedChecksums = scanResult.sampledChecksums,
-                    overlapVerifications = readResult.overlapVerifications,
-                    overlapFailures      = readResult.overlapFailures,
-                    speedReducedTo2x     = readResult.speedReducedTo2x
+                data class TrackScanOutcome(
+                    val matchingOffsets: Set<Int>,
+                    val debugInfo: CalibrationDebugInfo
                 )
 
+                suspend fun scanEligibleTrack(candidate: EligibleTrack): TrackScanOutcome {
+                    val resolvedTrackIndex = candidate.trackIndex
+                    val resolvedArTrackNumber = candidate.arTrackNumber
+                    val resolvedTrack = toc.tracks[resolvedTrackIndex]
+                    val resolvedNextLba = if (resolvedTrackIndex + 1 < toc.tracks.size)
+                        toc.tracks[resolvedTrackIndex + 1].lba else toc.effectiveAudioLeadOutLba
+                    val totalSectors = resolvedNextLba - resolvedTrack.lba
+                    val nativeTrackStart = resolvedTrack.lba // normalised LBA (pregap-adjusted, 150-based)
+                    val sectorsToRead = MAX_OFFSET_SECTORS + totalSectors + MAX_OFFSET_SECTORS
+
+                    val normalisedReadStart = maxOf(0, nativeTrackStart - MAX_OFFSET_SECTORS)
+                    val actualPreSectors = nativeTrackStart - normalisedReadStart // 0..MAX_OFFSET_SECTORS
+                    val readStartLba = normalisedReadStart - toc.pregapOffset
+
+                    // Never ask the optical drive to read sectors at or beyond the audio lead-out;
+                    // pad any trailing headroom beyond lead-out with digital silence.
+                    val trailingSilenceSectors = maxOf(0, (normalisedReadStart + sectorsToRead) - toc.effectiveAudioLeadOutLba)
+                    val sectorsToReadFromDrive = (sectorsToRead - trailingSilenceSectors).coerceAtLeast(0)
+
+                    val rawReadResult = readTrackPcm(readStartLba, sectorsToReadFromDrive) { fraction ->
+                        updateStepState(
+                            stepIndex,
+                            CalibrationStepState.Scanning(fraction.coerceIn(0f, 1f), "Reading audio data...")
+                        )
+                    }
+
+                    val expectedTotalBytes = sectorsToRead * CALIBRATION_SECTOR_BYTES
+                    val fullPcm = if (rawReadResult.pcm.size < expectedTotalBytes) {
+                        rawReadResult.pcm.copyOf(expectedTotalBytes)
+                    } else {
+                        rawReadResult.pcm
+                    }
+
+                    val isFirstTrack = (resolvedTrackIndex == 0)
+                    val isLastTrack = (resolvedTrackIndex == toc.tracks.size - 1)
+
+                    val v1Result: CalibrationOffsetScanResult? = if (candidate.validV1.isNotEmpty()) {
+                        val expectedV1 = candidate.validV1.map { it.crcV1 }.toSet()
+                        withContext(defaultDispatcher) {
+                            scanAccurateRipV1Offsets(
+                                fullPcm = fullPcm,
+                                totalSectors = totalSectors,
+                                actualPreSectors = actualPreSectors,
+                                expectedV1Checksums = expectedV1,
+                                isFirstTrack = isFirstTrack,
+                                isLastTrack = isLastTrack,
+                                maxOffsetSamples = MAX_OFFSET_SAMPLES,
+                                isActive = { isActive },
+                                onProgress = { offset, fraction ->
+                                    updateStepState(
+                                        stepIndex,
+                                        CalibrationStepState.Scanning(fraction.coerceIn(0f, 1f), "Verifying offset $offset...")
+                                    )
+                                }
+                            )
+                        }
+                    } else {
+                        null
+                    }
+
+                    // If V1 matched nothing (or only V2 checksums exist), run the fast concurrent V2 scan
+                    // against all valid V2 entries — including V2-only pressings where crcV1 == 0.
+                    val v2Result: CalibrationOffsetScanResult? = if (
+                        (v1Result == null || v1Result.matchingOffsets.isEmpty()) &&
+                        candidate.validV2.isNotEmpty()
+                    ) {
+                        val expectedV2 = candidate.validV2.mapNotNull { it.crcV2 }.toSet()
+                        scanAccurateRipV2OffsetsConcurrent(
+                            fullPcm = fullPcm,
+                            totalSectors = totalSectors,
+                            actualPreSectors = actualPreSectors,
+                            expectedV2Checksums = expectedV2,
+                            isFirstTrack = isFirstTrack,
+                            isLastTrack = isLastTrack,
+                            maxOffsetSamples = MAX_OFFSET_SAMPLES,
+                            priorityOffsets = priorityOffsets,
+                            dispatcher = defaultDispatcher,
+                            isActive = { isActive },
+                            onProgress = { offset, fraction ->
+                                updateStepState(
+                                    stepIndex,
+                                    CalibrationStepState.Scanning(fraction.coerceIn(0f, 1f), "Verifying V2 offset $offset...")
+                                )
+                            }
+                        )
+                    } else {
+                        null
+                    }
+
+                    val matchingOffsets = (v1Result?.matchingOffsets.orEmpty() + v2Result?.matchingOffsets.orEmpty()).toSet()
+                    val validEntries = candidate.rawChecksums.filter {
+                        it.confidence > 0 && (it.crcV1 != 0L || (it.crcV2 ?: 0L) != 0L)
+                    }
+                    val filteredCount = candidate.rawChecksums.size - validEntries.size
+
+                    val stepDebugInfo = CalibrationDebugInfo(
+                        discId = discIdUrl,
+                        trackUsed = resolvedTrackIndex + 1,
+                        arTrackNumber = resolvedArTrackNumber,
+                        nativeTrackStart = nativeTrackStart,
+                        normalisedReadStart = normalisedReadStart,
+                        physicalReadStartLba = readStartLba,
+                        actualPreSectors = actualPreSectors,
+                        sectorsToRead = sectorsToRead,
+                        totalSectors = totalSectors,
+                        expectedChecksums = buildList {
+                            addAll(validEntries.map { meta ->
+                                val v1Hex = meta.crcV1.toString(16).uppercase().padStart(8, '0')
+                                val v2 = meta.crcV2 ?: 0L
+                                val v2Hex = v2.toString(16).uppercase().padStart(8, '0')
+                                when {
+                                    meta.crcV1 != 0L && v2 != 0L -> "0x$v1Hex [V2:0x$v2Hex] (conf ${meta.confidence})"
+                                    v2 != 0L -> "0x$v2Hex [V2] (conf ${meta.confidence})"
+                                    else -> "0x$v1Hex (conf ${meta.confidence})"
+                                }
+                            })
+                            if (filteredCount > 0) add("[$filteredCount zero-confidence placeholder(s) filtered]")
+                        },
+                        sampledComputedChecksums = buildList {
+                            v1Result?.let { addAll(it.sampledChecksums) }
+                            v2Result?.let { addAll(it.sampledChecksums) }
+                        },
+                        overlapVerifications = rawReadResult.overlapVerifications,
+                        overlapFailures = rawReadResult.overlapFailures,
+                        speedReducedTo2x = rawReadResult.speedReducedTo2x
+                    )
+
+                    return TrackScanOutcome(
+                        matchingOffsets = matchingOffsets,
+                        debugInfo = stepDebugInfo
+                    )
+                }
+
+                var outcome = scanEligibleTrack(eligibleTracks[0])
+
+                // If primary track yielded no matching offsets across both V1 and V2, try one alternate
+                // eligible track on the disc (e.g. partial submission or scratched primary track).
+                if (outcome.matchingOffsets.isEmpty() && eligibleTracks.size >= 2 && isActive) {
+                    val fallbackOutcome = try {
+                        scanEligibleTrack(eligibleTracks[1])
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        AppLogger.w("OffsetCalibration", "Fallback track ${eligibleTracks[1].arTrackNumber} failed: ${e.message}")
+                        null
+                    }
+                    if (fallbackOutcome != null && fallbackOutcome.matchingOffsets.isNotEmpty()) {
+                        outcome = fallbackOutcome
+                    }
+                }
+
                 appendStepReport(CalibrationStepReport(
-                    stepNumber      = stepIndex + 1,
-                    discId          = discIdUrl,
-                    matchingOffsets = scanResult.matchingOffsets,
-                    debugInfo       = stepDebugInfo
+                    stepNumber = stepIndex + 1,
+                    discId = discIdUrl,
+                    matchingOffsets = outcome.matchingOffsets,
+                    debugInfo = outcome.debugInfo
                 ))
 
                 // Record this step's candidate set and transition to Success regardless of
                 // whether matchingOffsets is empty — the intersection decides the final result.
                 _uiState.update { current ->
-                    current.copy(candidateSets = current.candidateSets + listOf(scanResult.matchingOffsets))
+                    current.copy(candidateSets = current.candidateSets + listOf(outcome.matchingOffsets))
                 }
                 updateStepState(stepIndex, CalibrationStepState.Success)
                 completedSuccessfully = true

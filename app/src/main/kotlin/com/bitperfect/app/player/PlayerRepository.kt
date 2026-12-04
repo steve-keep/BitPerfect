@@ -41,6 +41,10 @@ open class PlayerRepository(
 ) {
     open val onRecentlyPlayedUpdated = MutableSharedFlow<Unit>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
 
+    open fun notifyRecentlyPlayedUpdated() {
+        onRecentlyPlayedUpdated.tryEmit(Unit)
+    }
+
     fun interface MediaControllerFactory {
         fun build(context: Context, token: SessionToken): ListenableFuture<MediaController>
     }
@@ -137,7 +141,6 @@ open class PlayerRepository(
 
             scope.launch {
                 kotlinx.coroutines.delay(500)
-                recordRecentlyPlayed(mediaItem)
                 updateSyncedLyrics(mediaItem)
             }
         }
@@ -190,75 +193,6 @@ open class PlayerRepository(
                     e.printStackTrace()
                 }
                 _syncedLyrics.value = null
-            }
-        }
-
-        private fun recordRecentlyPlayed(mediaItem: MediaItem) {
-            val trackId = mediaItem.mediaId.toLongOrNull() ?: return
-
-            scope.launch {
-                val track = libraryRepository.getTrack(trackId, settingsManager.outputFolderUri) ?: return@launch
-                val albumId = track.albumId
-                if (albumId == -1L) return@launch
-
-                val outputUriStr = settingsManager.outputFolderUri ?: return@launch
-                val parentDir = DocumentFile.fromTreeUri(context, Uri.parse(outputUriStr))
-                if (parentDir == null || !parentDir.exists() || !parentDir.isDirectory) return@launch
-
-                val recentFile = parentDir.findFile("recently-played.jsonl") ?: parentDir.createFile("application/x-ndjson", "recently-played.jsonl")
-                if (recentFile == null) return@launch
-
-                try {
-                    val tags = libraryRepository.getTrackFlacTags(trackId)
-
-                    val json = JSONObject().apply {
-                        put("timestamp", System.currentTimeMillis())
-                        speakerTypeProvider?.let { provider ->
-                            put("speakerType", provider.getCurrentType().id)
-                        }
-                        put("albumId", albumId)
-                        put("albumTitle", track.albumTitle)
-                        put("artist", track.artist)
-                        put("trackId", track.id)
-                        put("trackTitle", track.title)
-                        put("trackNumber", track.trackNumber)
-
-                        tags["BPM"]?.toFloatOrNull()?.let { put("bpm", it) }
-                        tags["INITIALKEY"]?.let { put("initialKey", it) }
-                        tags["ENERGY"]?.toFloatOrNull()?.let { put("energy", it) }
-                        tags["REPLAYGAIN_TRACK_GAIN"]?.removeSuffix(" dB")?.toFloatOrNull()?.let { put("replayGainDb", it) }
-                        tags["REPLAYGAIN_TRACK_PEAK"]?.toFloatOrNull()?.let { put("replayGainPeak", it) }
-
-                        put("accurateRipVerified", track.isAccurateRipVerified)
-                        tags["GENRE"]?.let { put("genre", it) }
-                        tags["DATE"]?.let { put("year", it) }
-                        tags["ALBUMARTIST"]?.let { put("albumArtist", it) }
-                        put("discNumber", track.discNumber)
-                        put("durationMs", track.durationMs)
-                        tags["MUSICBRAINZ_ALBUMID"]?.let { put("mbAlbumId", it) }
-                        tags["MUSICBRAINZ_TRACKID"]?.let { put("mbTrackId", it) }
-
-                        val styleTags = mutableListOf<String>()
-                        for ((key, value) in tags) {
-                            if (key == "STYLE" || key == "GENRE") {
-                                styleTags.add(value)
-                            }
-                        }
-                        if (styleTags.isNotEmpty()) {
-                            val jsonArray = org.json.JSONArray()
-                            styleTags.distinct().forEach { jsonArray.put(it) }
-                            put("tags", jsonArray)
-                        }
-
-                    }
-
-                    context.contentResolver.openOutputStream(recentFile.uri, "wa")?.use { out ->
-                        out.write((json.toString() + "\n").toByteArray(Charsets.UTF_8))
-                    }
-                    onRecentlyPlayedUpdated.tryEmit(Unit)
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
             }
         }
 

@@ -14,7 +14,10 @@ android {
         applicationId "com.bitperfect.app"
         minSdk 29
         targetSdk 34
-        versionCode project.findProperty("versionCode")?.toInteger() ?: 1
+        long epochSecondsSince2026 = (System.currentTimeMillis().intdiv(1000L) - 1767225600L).toLong()
+        long epochMinutesSince2026 = epochSecondsSince2026.intdiv(60L).toLong()
+        int defaultVersionCode = (int) Math.min((long) Integer.MAX_VALUE - 1L, Math.max(10000L, epochMinutesSince2026))
+        versionCode project.findProperty("versionCode")?.toInteger() ?: defaultVersionCode
         versionName project.findProperty("versionName") ?: "1.0"
 
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
