@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.shape.CircleShape
@@ -68,6 +69,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
@@ -381,11 +383,12 @@ fun NowPlayingScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(
-                        top = 24.dp + WindowInsets.statusBars.asPaddingValues().calculateTopPadding(),
-                        bottom = 24.dp,
+                        top = 8.dp + WindowInsets.statusBars.asPaddingValues().calculateTopPadding(),
+                        bottom = 16.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
                         start = 24.dp,
                         end = 24.dp
-                    ),
+                    )
+                    .testTag("now_playing_root_column"),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Top
             ) {
@@ -393,7 +396,8 @@ fun NowPlayingScreen(
             Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(bottom = 32.dp),
+                .padding(bottom = 16.dp)
+                .testTag("now_playing_top_bar"),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -432,7 +436,7 @@ fun NowPlayingScreen(
 
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .weight(1f, fill = false)
                     .aspectRatio(1f)
                     .graphicsLayer {
                         rotationY = rotation
@@ -484,7 +488,7 @@ fun NowPlayingScreen(
                 }
             }
 
-        Spacer(modifier = Modifier.height(32.dp))
+        Spacer(modifier = Modifier.height(24.dp))
 
         if (trackFormatInfo != null) {
             Surface(
@@ -523,7 +527,7 @@ fun NowPlayingScreen(
             overflow = TextOverflow.Ellipsis
         )
 
-        Spacer(modifier = Modifier.height(32.dp))
+        Spacer(modifier = Modifier.height(24.dp))
 
         val durationMs = currentTrack?.durationMs ?: 0L
         val currentPosition = positionMs.coerceAtMost(durationMs)
@@ -634,20 +638,25 @@ fun NowPlayingScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 16.dp, horizontal = 16.dp),
+                    .padding(vertical = 8.dp)
+                    .testTag("now_playing_bottom_bar"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
                     onClick = onOutputDeviceClick,
                     enabled = enabled,
-                    modifier = Modifier.size(48.dp)
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("now_playing_output_device_button")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Speaker,
                         contentDescription = "Output Device",
                         tint = if (isExternalOutput) primaryColor else Color.White.copy(alpha = if (enabled) 0.85f else 0.4f),
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier
+                            .size(30.dp)
+                            .testTag("now_playing_output_device_icon")
                     )
                 }
 
@@ -657,13 +666,17 @@ fun NowPlayingScreen(
                             bottomSheetScaffoldState.bottomSheetState.expand()
                         }
                     },
-                    modifier = Modifier.size(48.dp)
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("now_playing_queue_button")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.QueueMusic,
                         contentDescription = "Queue",
                         tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(24.dp)
+                        modifier = Modifier
+                            .size(30.dp)
+                            .testTag("now_playing_queue_icon")
                     )
                 }
             }
