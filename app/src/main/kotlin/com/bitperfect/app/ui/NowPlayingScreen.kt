@@ -67,6 +67,7 @@ import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -74,6 +75,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -434,205 +436,246 @@ fun NowPlayingScreen(
                 label = "card_flip"
             )
 
-            Box(
+            Layout(
                 modifier = Modifier
-                    .weight(1f, fill = false)
-                    .aspectRatio(1f)
-                    .graphicsLayer {
-                        rotationY = rotation
-                        cameraDistance = 12f * density
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                if (rotation <= 90f) {
-                    if (currentAlbumArtUri != null) {
-                        AsyncImage(
-                            model = ImageRequest.Builder(LocalContext.current)
-                                .data(currentAlbumArtUri)
-                                .crossfade(true)
-                                .build(),
-                            contentDescription = "Album Art",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(12.dp))
-                        )
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color(0xFF141414)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Album,
-                                contentDescription = "No Album Art",
-                                modifier = Modifier.size(64.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                    .weight(1f)
+                    .fillMaxWidth(),
+                content = {
+                    Box(
+                        modifier = Modifier
+                            .testTag("now_playing_artwork")
+                            .graphicsLayer {
+                                rotationY = rotation
+                                cameraDistance = 12f * density
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (rotation <= 90f) {
+                            if (currentAlbumArtUri != null) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(LocalContext.current)
+                                        .data(currentAlbumArtUri)
+                                        .crossfade(true)
+                                        .build(),
+                                    contentDescription = "Album Art",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(12.dp))
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(Color(0xFF141414)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Album,
+                                        contentDescription = "No Album Art",
+                                        modifier = Modifier.size(64.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .graphicsLayer { rotationY = 180f }
+                            ) {
+                                LyricsCard(
+                                    lrcLines = lrcLines,
+                                    positionMs = positionMs,
+                                    modifier = Modifier.fillMaxSize(),
+                                    activeColor = primaryColor
+                                )
+                            }
                         }
                     }
-                } else {
-                    Box(modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(12.dp))
-                        .graphicsLayer { rotationY = 180f }) {
-                        LyricsCard(
-                            lrcLines = lrcLines,
-                            positionMs = positionMs,
-                            modifier = Modifier.fillMaxSize(),
-                            activeColor = primaryColor
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("now_playing_controls"),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        if (trackFormatInfo != null) {
+                            Surface(
+                                shape = CircleShape,
+                                color = primaryColor,
+                                modifier = Modifier.padding(bottom = 16.dp)
+                            ) {
+                                Text(
+                                    text = trackFormatInfo!!,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.Black,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = currentTrackTitle ?: "Unknown Track",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
                         )
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        val artistName = currentTrackArtist ?: "Unknown Artist"
+                        val albumTitle = currentAlbumTitle ?: "Unknown Album"
+                        Text(
+                            text = "$artistName · $albumTitle",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = primaryColor,
+                            textAlign = TextAlign.Center,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+
+                        Spacer(modifier = Modifier.height(24.dp))
+
+                        val durationMs = currentTrack?.durationMs ?: 0L
+                        val currentPosition = positionMs.coerceAtMost(durationMs)
+                        val remainingMs = durationMs - currentPosition
+
+                        val interactionSource = androidx.compose.runtime.remember { MutableInteractionSource() }
+
+                        androidx.compose.material3.Slider(
+                            value = currentPosition.toFloat(),
+                            valueRange = 0f..(durationMs.toFloat().coerceAtLeast(1f)),
+                            onValueChange = { viewModel.seekTo(it.toLong()) },
+                            modifier = Modifier.fillMaxWidth(),
+                            interactionSource = interactionSource,
+                            colors = androidx.compose.material3.SliderDefaults.colors(
+                                thumbColor = Color.White,
+                                activeTrackColor = Color.White,
+                                inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+                            ),
+                            thumb = {
+                                androidx.compose.material3.SliderDefaults.Thumb(
+                                    interactionSource = interactionSource,
+                                    modifier = Modifier.size(12.dp),
+                                    colors = androidx.compose.material3.SliderDefaults.colors(
+                                        thumbColor = Color.White
+                                    )
+                                )
+                            },
+                            track = { sliderState ->
+                                androidx.compose.material3.SliderDefaults.Track(
+                                    sliderState = sliderState,
+                                    modifier = Modifier.height(2.dp),
+                                    colors = androidx.compose.material3.SliderDefaults.colors(
+                                        activeTrackColor = Color.White,
+                                        inactiveTrackColor = Color.White.copy(alpha = 0.3f)
+                                    )
+                                )
+                            }
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = formatTimeMs(currentPosition),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "-${formatTimeMs(remainingMs)}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(16.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(
+                                onClick = { viewModel.skipPrev() },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SkipPrevious,
+                                    contentDescription = "Previous",
+                                    modifier = Modifier.size(32.dp),
+                                    tint = Color.White
+                                )
+                            }
+
+                            Surface(
+                                onClick = { viewModel.togglePlayPause() },
+                                modifier = Modifier.size(72.dp),
+                                shape = CircleShape,
+                                color = primaryColor,
+                                contentColor = Color.Black
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = if (isPlaying) "Pause" else "Play",
+                                        modifier = Modifier.size(48.dp)
+                                    )
+                                }
+                            }
+
+                            IconButton(
+                                onClick = { viewModel.skipNext() },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.SkipNext,
+                                    contentDescription = "Next",
+                                    modifier = Modifier.size(32.dp),
+                                    tint = Color.White
+                                )
+                            }
+                        }
                     }
                 }
-            }
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        if (trackFormatInfo != null) {
-            Surface(
-                shape = CircleShape,
-                color = primaryColor,
-                modifier = Modifier.padding(bottom = 16.dp)
-            ) {
-                Text(
-                    text = trackFormatInfo!!,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = Color.Black,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            ) { measurables, constraints ->
+                val controlsPlaceable = measurables[1].measure(
+                    constraints.copy(minWidth = 0, minHeight = 0)
                 )
-            }
-        }
+                val minGapPx = 16.dp.roundToPx()
+                val availableForArtwork = (constraints.maxHeight - controlsPlaceable.height - minGapPx)
+                    .coerceAtLeast(0)
+                val artworkSize = minOf(constraints.maxWidth, availableForArtwork)
+                val artworkPlaceable = measurables[0].measure(
+                    Constraints.fixed(artworkSize, artworkSize)
+                )
 
-        Text(
-            text = currentTrackTitle ?: "Unknown Track",
-            style = MaterialTheme.typography.headlineSmall,
-            color = Color.White,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            textAlign = TextAlign.Center
-        )
+                val remainingHeight = (constraints.maxHeight - artworkSize - controlsPlaceable.height)
+                    .coerceAtLeast(0)
+                val artworkToControlsGap = minOf(24.dp.roundToPx(), remainingHeight)
+                val afterControlsGap = (remainingHeight - artworkToControlsGap).coerceAtLeast(0)
+                val artworkY = (afterControlsGap / 4).coerceAtMost(8.dp.roundToPx())
+                val controlsY = artworkY + artworkSize + artworkToControlsGap + ((afterControlsGap - artworkY) / 2)
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        val artistName = currentTrackArtist ?: "Unknown Artist"
-        val albumTitle = currentAlbumTitle ?: "Unknown Album"
-        Text(
-            text = "$artistName · $albumTitle",
-            style = MaterialTheme.typography.bodyLarge,
-            color = primaryColor, // Dynamic or fallback color
-            textAlign = TextAlign.Center,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-
-        Spacer(modifier = Modifier.height(24.dp))
-
-        val durationMs = currentTrack?.durationMs ?: 0L
-        val currentPosition = positionMs.coerceAtMost(durationMs)
-        val remainingMs = durationMs - currentPosition
-
-        val interactionSource = androidx.compose.runtime.remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-
-        androidx.compose.material3.Slider(
-            value = currentPosition.toFloat(),
-            valueRange = 0f..(durationMs.toFloat().coerceAtLeast(1f)),
-            onValueChange = { viewModel.seekTo(it.toLong()) },
-            modifier = Modifier.fillMaxWidth(),
-            interactionSource = interactionSource,
-            colors = androidx.compose.material3.SliderDefaults.colors(
-                thumbColor = Color.White,
-                activeTrackColor = Color.White,
-                inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-            ),
-            thumb = {
-                androidx.compose.material3.SliderDefaults.Thumb(
-                    interactionSource = interactionSource,
-                    modifier = Modifier.size(12.dp),
-                    colors = androidx.compose.material3.SliderDefaults.colors(
-                        thumbColor = Color.White
+                layout(constraints.maxWidth, constraints.maxHeight) {
+                    artworkPlaceable.placeRelative(
+                        x = (constraints.maxWidth - artworkSize) / 2,
+                        y = artworkY
                     )
-                )
-            },
-            track = { sliderState ->
-                androidx.compose.material3.SliderDefaults.Track(
-                    sliderState = sliderState,
-                    modifier = Modifier.height(2.dp),
-                    colors = androidx.compose.material3.SliderDefaults.colors(
-                        activeTrackColor = Color.White,
-                        inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                    )
-                )
-            }
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                text = formatTimeMs(currentPosition),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Text(
-                text = "-${formatTimeMs(remainingMs)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceEvenly,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(
-                onClick = { viewModel.skipPrev() },
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.SkipPrevious,
-                    contentDescription = "Previous",
-                    modifier = Modifier.size(32.dp),
-                    tint = Color.White
-                )
-            }
-
-            Surface(
-                onClick = { viewModel.togglePlayPause() },
-                modifier = Modifier.size(72.dp),
-                shape = CircleShape,
-                color = primaryColor, // Dynamic or fallback color
-                contentColor = Color.Black
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause" else "Play",
-                        modifier = Modifier.size(48.dp)
+                    controlsPlaceable.placeRelative(
+                        x = 0,
+                        y = controlsY
                     )
                 }
-            }
-
-            IconButton(
-                onClick = { viewModel.skipNext() },
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.SkipNext,
-                    contentDescription = "Next",
-                    modifier = Modifier.size(32.dp),
-                    tint = Color.White
-                )
-            }
             }
 
             // Bottom Up Next Bar
-            Spacer(modifier = Modifier.weight(1f))
 
             val coroutineScope = androidx.compose.runtime.rememberCoroutineScope()
             Row(

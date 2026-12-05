@@ -71,6 +71,20 @@ class NowPlayingScreenTest {
         val topPadding = topBarBounds.top - rootBounds.top
         assertTrue("Expected compact top padding (<= 12.dp), got $topPadding", topPadding <= 12.dp)
 
+        val artworkBounds = composeTestRule.onNodeWithTag("now_playing_artwork")
+            .getUnclippedBoundsInRoot()
+        val artworkWidth = artworkBounds.right - artworkBounds.left
+        val artworkHeight = artworkBounds.bottom - artworkBounds.top
+        assertTrue("Expected full-width artwork (>= 320.dp), got $artworkWidth", artworkWidth >= 320.dp)
+        assertEquals("Expected square artwork", artworkWidth.value, artworkHeight.value, 1f)
+
+        val controlsBounds = composeTestRule.onNodeWithTag("now_playing_controls")
+            .getUnclippedBoundsInRoot()
+        val bottomBarBounds = composeTestRule.onNodeWithTag("now_playing_bottom_bar")
+            .getUnclippedBoundsInRoot()
+        val gapAboveBottomBar = bottomBarBounds.top - controlsBounds.bottom
+        assertTrue("Expected balanced gap above bottom bar (0..80.dp), got $gapAboveBottomBar", gapAboveBottomBar >= 0.dp && gapAboveBottomBar <= 80.dp)
+
         val outputButton = composeTestRule.onNodeWithTag("now_playing_output_device_button")
         outputButton.assertIsDisplayed()
             .assertWidthIsAtLeast(48.dp)
