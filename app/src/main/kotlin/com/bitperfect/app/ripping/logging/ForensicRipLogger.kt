@@ -58,7 +58,7 @@ class DefaultForensicRipLogger : ForensicRipLogger {
         }
         val initialSpeedEvent = events.filterIsInstance<RipLogEvent.DriveSpeedChanged>().firstOrNull { it.reason == "rip_start" }
         if (initialSpeedEvent != null) {
-            sb.append("Drive speed             : ${if (initialSpeedEvent.speed.kbps == 705) "4x" else "2x"}\n")
+            sb.append("Drive speed             : ${initialSpeedEvent.speed.label}\n")
         }
         sb.append("\n")
 
@@ -169,7 +169,7 @@ class DefaultForensicRipLogger : ForensicRipLogger {
                     val lbaMatch = "lba=(\\d+)".toRegex().find(speedEvent.reason)
                     val lba = lbaMatch?.groupValues?.get(1)
                     val lbaString = if (lba != null) "LBA $lba" else "unknown LBA"
-                    sb.append("Drive speed             : ${if (speedEvent.speed.kbps == 352) "2x" else "4x"} (reduced due to persistent read failure at $lbaString)\n")
+                    sb.append("Drive speed             : ${speedEvent.speed.label} (reduced due to persistent read failure at $lbaString)\n")
                 }
             }
             if (speedChangeEvents.isNotEmpty()) {

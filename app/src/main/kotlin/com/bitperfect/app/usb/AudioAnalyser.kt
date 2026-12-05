@@ -89,6 +89,52 @@ class AudioAnalyser {
             0.5f * (1f - cos(2f * PI.toFloat() * i / (STFT_WINDOW_SIZE - 1)))
         }
 
+        private class FftPlan(val n: Int) {
+            val bitRev = IntArray(n)
+            val stageWRe: Array<FloatArray>
+            val stageWIm: Array<FloatArray>
+
+            init {
+                var j = 0
+                for (i in 0 until n) {
+                    bitRev[i] = j
+                    var k = n ushr 1
+                    while (k > 0 && k <= j) {
+                        j -= k
+                        k = k ushr 1
+                    }
+                    j += k
+                }
+
+                val stages = Integer.numberOfTrailingZeros(n)
+                stageWRe = Array(stages) { FloatArray(0) }
+                stageWIm = Array(stages) { FloatArray(0) }
+                var mMax = 1
+                for (stage in 0 until stages) {
+                    val wReArr = FloatArray(mMax)
+                    val wImArr = FloatArray(mMax)
+                    val theta = (-PI / mMax).toFloat()
+                    val wPr = cos(theta)
+                    val wPi = sin(theta)
+                    var wRe = 1f
+                    var wIm = 0f
+                    for (m in 0 until mMax) {
+                        wReArr[m] = wRe
+                        wImArr[m] = wIm
+                        val t = wRe
+                        wRe = wRe * wPr - wIm * wPi
+                        wIm = wIm * wPr + t * wPi
+                    }
+                    stageWRe[stage] = wReArr
+                    stageWIm[stage] = wImArr
+                    mMax = mMax shl 1
+                }
+            }
+        }
+
+        private val BPM_FFT_PLAN = FftPlan(BPM_WINDOW_SIZE)
+        private val STFT_FFT_PLAN = FftPlan(STFT_WINDOW_SIZE)
+
         private val CHROMA_BIN_LUT = IntArray(STFT_WINDOW_SIZE / 2) { i ->
             if (i == 0) {
                 -1
@@ -118,11 +164,11 @@ class AudioAnalyser {
             val rShort = right.toShort()
 
             // Normalised -1.0 to 1.0 mono mix
-            val mono = ((lShort + rShort) / 2.0f) / 32768.0f
+            val mono = ((lShort + rShort) * 0.5f) * (1.0f / 32768.0f)
 
             // Peak tracking (absolute maximum sample value)
-            val lAbs = kotlin.math.abs(lShort.toFloat() / 32768.0f)
-            val rAbs = kotlin.math.abs(rShort.toFloat() / 32768.0f)
+            val lAbs = kotlin.math.abs(lShort.toFloat() * (1.0f / 32768.0f))
+            val rAbs = kotlin.math.abs(rShort.toFloat() * (1.0f / 32768.0f))
             if (lAbs > maxPeak) maxPeak = lAbs
             if (rAbs > maxPeak) maxPeak = rAbs
 
@@ -164,26 +210,29 @@ class AudioAnalyser {
 
     private fun applyReplayGainFilter(sample: Double): Double {
         // Filter 1: Yule-Walker
-        x1[filterIdx1] = sample
-        var y1_val = b1[0] * x1[filterIdx1]
+        val f1 = filterIdx1
+        x1[f1] = sample
+        var y1Val = b1[0] * sample
+        var idx1 = f1
         for (i in 1..9) {
-            val idx = (filterIdx1 - i + 10) % 10
-            y1_val += b1[i] * x1[idx] - a1[i] * y1[idx]
+            idx1 = if (idx1 == 0) 9 else idx1 - 1
+            y1Val += b1[i] * x1[idx1] - a1[i] * y1[idx1]
         }
-        y1[filterIdx1] = y1_val
-        filterIdx1 = (filterIdx1 + 1) % 10
+        y1[f1] = y1Val
+        filterIdx1 = if (f1 == 9) 0 else f1 + 1
 
         // Filter 2: Butterworth
-        x2[filterIdx2] = y1_val
-        var y2_val = b2[0] * x2[filterIdx2]
-        for (i in 1..2) {
-            val idx = (filterIdx2 - i + 3) % 3
-            y2_val += b2[i] * x2[idx] - a2[i] * y2[idx]
-        }
-        y2[filterIdx2] = y2_val
-        filterIdx2 = (filterIdx2 + 1) % 3
+        val f2 = filterIdx2
+        x2[f2] = y1Val
+        val prev1 = if (f2 == 0) 2 else f2 - 1
+        val prev2 = if (prev1 == 0) 2 else prev1 - 1
+        val y2Val = b2[0] * y1Val +
+            b2[1] * x2[prev1] - a2[1] * y2[prev1] +
+            b2[2] * x2[prev2] - a2[2] * y2[prev2]
+        y2[f2] = y2Val
+        filterIdx2 = if (f2 == 2) 0 else f2 + 1
 
-        return y2_val
+        return y2Val
     }
 
     private fun processBpmWindow() {
@@ -192,7 +241,7 @@ class AudioAnalyser {
             bpmComplex[2 * i + 1] = 0f
         }
 
-        fft(bpmComplex, bpmWindowSize)
+        fftWithPlan(bpmComplex, BPM_FFT_PLAN)
 
         var flux = 0f
         for (i in 0 until bpmWindowSize / 2) {
@@ -212,7 +261,7 @@ class AudioAnalyser {
             stftComplex[2 * i + 1] = 0f
         }
 
-        fft(stftComplex, stftWindowSize)
+        fftWithPlan(stftComplex, STFT_FFT_PLAN)
 
         for (i in 1 until stftWindowSize / 2) { // Skip DC
             val bin = CHROMA_BIN_LUT[i]
@@ -224,50 +273,35 @@ class AudioAnalyser {
         }
     }
 
-    private fun fft(data: FloatArray, n: Int) {
-        // Bit-reversal permutation
-        var j = 0
+    private fun fftWithPlan(data: FloatArray, plan: FftPlan) {
+        val n = plan.n
+        val bitRev = plan.bitRev
         for (i in 0 until n - 1) {
+            val j = bitRev[i]
             if (i < j) {
-                var temp = data[2 * i]
-                data[2 * i] = data[2 * j]
-                data[2 * j] = temp
-                temp = data[2 * i + 1]
-                data[2 * i + 1] = data[2 * j + 1]
-                data[2 * j + 1] = temp
+                val i2 = i shl 1
+                val j2 = j shl 1
+                var temp = data[i2]
+                data[i2] = data[j2]
+                data[j2] = temp
+                temp = data[i2 + 1]
+                data[i2 + 1] = data[j2 + 1]
+                data[j2 + 1] = temp
             }
-            var k = n / 2
-            while (k <= j) {
-                j -= k
-                k /= 2
-            }
-            j += k
         }
 
-        // Cooley-Tukey
         var mMax = 1
+        var stage = 0
         while (n > mMax) {
             val step = mMax shl 1
-            val theta = (-PI / mMax).toFloat()
-            val wPr = cos(theta)
-            val wPi = sin(theta)
-            var wRe = 1f
-            var wIm = 0f
-
-            for (m in 0 until mMax) {
-                wReTable[m] = wRe
-                wImTable[m] = wIm
-                val t = wRe
-                wRe = wRe * wPr - wIm * wPi
-                wIm = wIm * wPr + t * wPi
-            }
-
+            val wReArr = plan.stageWRe[stage]
+            val wImArr = plan.stageWIm[stage]
             for (i in 0 until n step step) {
                 for (m in 0 until mMax) {
-                    val idx1 = 2 * (i + m)
-                    val idx2 = 2 * (i + m + mMax)
-                    val wr = wReTable[m]
-                    val wi = wImTable[m]
+                    val idx1 = (i + m) shl 1
+                    val idx2 = (i + m + mMax) shl 1
+                    val wr = wReArr[m]
+                    val wi = wImArr[m]
 
                     val d2r = data[idx2]
                     val d2i = data[idx2 + 1]
@@ -284,6 +318,7 @@ class AudioAnalyser {
                 }
             }
             mMax = step
+            stage++
         }
     }
 

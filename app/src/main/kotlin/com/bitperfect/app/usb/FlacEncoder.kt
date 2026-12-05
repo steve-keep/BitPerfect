@@ -43,7 +43,11 @@ class FlacEncoder(
         var eosSubmitted = false
 
         while (offset < pcmData.size || (isEndOfStream && !eosSubmitted)) {
-            val inputBufferIndex = codec.dequeueInputBuffer(10000)
+            var inputBufferIndex = codec.dequeueInputBuffer(0L)
+            if (inputBufferIndex < 0) {
+                drainEncoder(codec, waitForEos = false)
+                inputBufferIndex = codec.dequeueInputBuffer(2_000L)
+            }
             if (inputBufferIndex >= 0) {
                 val inputBuffer = codec.getInputBuffer(inputBufferIndex)
                 inputBuffer?.clear()
@@ -66,18 +70,23 @@ class FlacEncoder(
                 if (atEnd) eosSubmitted = true
             }
 
-            drainEncoder(codec)
+            drainEncoder(codec, waitForEos = eosSubmitted)
         }
     }
 
-    private fun drainEncoder(codec: MediaCodec) {
+    private fun drainEncoder(codec: MediaCodec, waitForEos: Boolean) {
+        val timeoutUs = if (waitForEos) 10_000L else 0L
+        var eosTryAgainCount = 0
         while (true) {
-            val outputBufferIndex = codec.dequeueOutputBuffer(bufferInfo, 10000)
+            val outputBufferIndex = codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
             if (outputBufferIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                break
+                if (!waitForEos || ++eosTryAgainCount >= MAX_EOS_POLL_RETRIES) {
+                    break
+                }
             } else if (outputBufferIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 // Ignore
             } else if (outputBufferIndex >= 0) {
+                eosTryAgainCount = 0
                 val outputBuffer = codec.getOutputBuffer(outputBufferIndex)
                 if (outputBuffer != null && bufferInfo.size > 0) {
                     // BUFFER_FLAG_CODEC_CONFIG carries the FLAC STREAMINFO block on most devices.
@@ -105,6 +114,10 @@ class FlacEncoder(
                 }
             }
         }
+    }
+
+    companion object {
+        private const val MAX_EOS_POLL_RETRIES = 10
     }
 
     internal fun processAndWriteChunk(chunk: ByteArray) {

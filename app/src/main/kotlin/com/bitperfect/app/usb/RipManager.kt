@@ -118,6 +118,10 @@ data class TrackRipState(
     val suspiciousRegions: List<com.bitperfect.app.ripping.paranoia.SuspiciousRead> = emptyList()
 )
 
+internal const val FAST_PATH_CHUNK_SIZE_SECTORS = 26
+internal const val FAST_PATH_OVERLAP_SIZE_SECTORS = 2
+private const val PROGRESS_EMIT_INTERVAL_MS = 100L
+
 class RipManager(
     private val context: Context,
     private val outputFolderUriString: String,
@@ -282,7 +286,9 @@ internal suspend fun ripTrack(
     incomingOverreadBuffer: ByteArray?,
     isCancelled: () -> Boolean,
     trackStartTimeMs: Long,
-    onProgress: (Float, com.bitperfect.app.ripping.paranoia.RipConfidence?, List<com.bitperfect.app.ripping.paranoia.SuspiciousRead>?) -> Unit
+    onProgress: (Float, com.bitperfect.app.ripping.paranoia.RipConfidence?, List<com.bitperfect.app.ripping.paranoia.SuspiciousRead>?) -> Unit,
+    fastPathChunkSize: Int = maxOf(config.chunkSize, FAST_PATH_CHUNK_SIZE_SECTORS),
+    fastPathOverlapSize: Int = minOf(config.overlapSize, FAST_PATH_OVERLAP_SIZE_SECTORS)
 ): TrackRipResult {
     var outputStream: java.io.OutputStream? = null
     var tempOutputStream: java.io.OutputStream? = null
@@ -330,21 +336,38 @@ internal suspend fun ripTrack(
 
                 val analyser = AudioAnalyser()
 
-                AppLogger.d("RipManager", "[US-014] Atomic read sizing configured. ChunkSize=${config.chunkSize} sectors, Overlap=${config.overlapSize} sectors")
+                AppLogger.d("RipManager", "[US-014] Atomic read sizing configured. ChunkSize=${config.chunkSize} sectors, Overlap=${config.overlapSize} sectors (fast-path: ${fastPathChunkSize}/${fastPathOverlapSize})")
                 var advanceSize = config.chunkSize - config.overlapSize
+                var currentChunkSize = config.chunkSize
+                var fastPathChunkLimit = maxOf(config.chunkSize, fastPathChunkSize)
 
-                val overlapVerifier = com.bitperfect.app.ripping.paranoia.OverlapVerifier(
+                val baseOverlapVerifier = com.bitperfect.app.ripping.paranoia.OverlapVerifier(
                     overlapSizeSectors = config.overlapSize
                 )
-                val rereadEngine = com.bitperfect.app.ripping.paranoia.RereadEngine(verifier = overlapVerifier, maxRereads = 6)
-                val recoveryCoordinator = com.bitperfect.app.ripping.paranoia.RecoveryCoordinator(
-                    rereadEngine = rereadEngine,
-                    verifier = overlapVerifier
+                val fastOverlapVerifier = if (fastPathOverlapSize in 1 until config.overlapSize) {
+                    com.bitperfect.app.ripping.paranoia.OverlapVerifier(overlapSizeSectors = fastPathOverlapSize)
+                } else {
+                    baseOverlapVerifier
+                }
+                val baseRereadEngine = com.bitperfect.app.ripping.paranoia.RereadEngine(verifier = baseOverlapVerifier, maxRereads = 6)
+                val baseRecoveryCoordinator = com.bitperfect.app.ripping.paranoia.RecoveryCoordinator(
+                    rereadEngine = baseRereadEngine,
+                    verifier = baseOverlapVerifier
                 )
+                val fastRecoveryCoordinator = if (fastOverlapVerifier === baseOverlapVerifier) {
+                    baseRecoveryCoordinator
+                } else {
+                    com.bitperfect.app.ripping.paranoia.RecoveryCoordinator(
+                        rereadEngine = com.bitperfect.app.ripping.paranoia.RereadEngine(verifier = fastOverlapVerifier, maxRereads = 6),
+                        verifier = fastOverlapVerifier
+                    )
+                }
+                var pendingBoundaryVerifier = baseOverlapVerifier
                 val fastPathEvaluator = com.bitperfect.app.ripping.paranoia.fastpath.FastPathEvaluator()
                 val streamingBehaviorAnalyzer = com.bitperfect.app.ripping.streaming.DefaultStreamingBehaviorAnalyzer()
 
                 var wasPreviousReadRecovery = false
+                var lastProgressEmitMs = 0L
 
                 var pendingChunk: VerifiedChunk? = null
 
@@ -368,20 +391,30 @@ internal suspend fun ripTrack(
                 val expectedTotalSectors = if (isLastTrack) totalSectors - config.tocOffset else totalSectors
                 val missingStartSectors = expectedTotalSectors - effectiveTotalSectors
 
-                val pcmChannel = Channel<ByteArray>(capacity = 4)
+                val pcmChannel = Channel<ByteArray>(capacity = 32)
+                val analyserChannel = Channel<ByteArray>(capacity = 32)
+
+                suspend fun dispatchPcm(data: ByteArray) {
+                    pcmChannel.send(data)
+                    analyserChannel.send(data)
+                }
 
                 val earlyResult: TrackRipResult? = coroutineScope {
                     val consumerJob = launch(Dispatchers.Default) {
                         for (chunk in pcmChannel) {
                             encoder.encode(chunk)
                             checksumAccumulator.accumulate(chunk)
+                        }
+                    }
+                    val analyserJob = launch(Dispatchers.Default) {
+                        for (chunk in analyserChannel) {
                             analyser.feed(chunk)
                         }
                     }
 
                     try {
                         if (overreadBuffer != null) {
-                            pcmChannel.send(overreadBuffer!!)
+                            dispatchPcm(overreadBuffer!!)
                             sectorsRead = 1
                             isFirstSector = false
                         }
@@ -396,20 +429,34 @@ internal suspend fun ripTrack(
                                 silenceBytes
                             }
 
-                            pcmChannel.send(trimmedSilence)
+                            dispatchPcm(trimmedSilence)
                             isFirstSector = false // Ensure the physical read loop doesn't trim again
                         }
 
 
                 while (sectorsRead < effectiveTotalSectors && !isCancelled()) {
-                    val sectorsToRead = minOf(config.chunkSize, effectiveTotalSectors - sectorsRead)
+                    var requestedChunkSize = currentChunkSize
+                    var sectorsToRead = minOf(requestedChunkSize, effectiveTotalSectors - sectorsRead)
 
-                    metricsCollector.recordAttempt(config.chunkSize)
+                    metricsCollector.recordAttempt(requestedChunkSize)
 
                     val readStartLba = firstLba + sectorsRead
                     val readStartTime = android.os.SystemClock.elapsedRealtime()
-                    val pcmData = session.readSectors(readStartLba, sectorsToRead)
-                    val readDuration = android.os.SystemClock.elapsedRealtime() - readStartTime
+                    var pcmData = session.readSectors(readStartLba, sectorsToRead)
+                    var readDuration = android.os.SystemClock.elapsedRealtime() - readStartTime
+
+                    if (pcmData == null && requestedChunkSize > config.chunkSize && DeviceStateManager.driveStatus.value is DriveStatus.DiscReady) {
+                        metricsCollector.recordTransportFailure(requestedChunkSize)
+                        AppLogger.w("RipManager", "Fast-path read size $requestedChunkSize failed at LBA $readStartLba; reverting to ${config.chunkSize} sectors")
+                        fastPathChunkLimit = config.chunkSize
+                        requestedChunkSize = config.chunkSize
+                        currentChunkSize = config.chunkSize
+                        sectorsToRead = minOf(requestedChunkSize, effectiveTotalSectors - sectorsRead)
+                        metricsCollector.recordAttempt(requestedChunkSize)
+                        val fallbackStartTime = android.os.SystemClock.elapsedRealtime()
+                        pcmData = session.readSectors(readStartLba, sectorsToRead)
+                        readDuration = android.os.SystemClock.elapsedRealtime() - fallbackStartTime
+                    }
 
                     if (pcmData != null) {
                         streamingReads.add(
@@ -421,11 +468,14 @@ internal suspend fun ripTrack(
                                 followedSeekRecovery = wasPreviousReadRecovery
                             )
                         )
-                        metricsCollector.recordSuccessfulRead(config.chunkSize)
+                        metricsCollector.recordSuccessfulRead(requestedChunkSize)
                         wasPreviousReadRecovery = false
                         val sectorsActuallyRead = pcmData.size / 2352
                         if (sectorsActuallyRead < sectorsToRead) {
-                            metricsCollector.recordShortRead(config.chunkSize)
+                            metricsCollector.recordShortRead(requestedChunkSize)
+                            if (requestedChunkSize > config.chunkSize) {
+                                fastPathChunkLimit = config.chunkSize
+                            }
                             AppLogger.w("RipManager", "Short read at LBA ${firstLba + sectorsRead}: " +
                                 "got $sectorsActuallyRead of $sectorsToRead sectors")
                             logger.record(RipLogEvent.TransportAnomaly(
@@ -435,18 +485,15 @@ internal suspend fun ripTrack(
                             ))
                         }
 
-                        // Determine if this is the final read
-                        // advanceSize is the stride. If reading advanceSize puts us past or at the end, it's final.
-
-
                         val currentLba = firstLba + sectorsRead
+                        val boundaryVerifier = pendingBoundaryVerifier
 
                         var currentChunk = VerifiedChunk(
                             startLba = currentLba,
                             endLba = currentLba + sectorsActuallyRead,
                             pcm = pcmData,
-                            overlapHead = overlapVerifier.extractOverlapHead(pcmData),
-                            overlapTail = overlapVerifier.extractOverlapTail(pcmData),
+                            overlapHead = boundaryVerifier.extractOverlapHead(pcmData),
+                            overlapTail = boundaryVerifier.extractOverlapTail(pcmData),
                             rereadCount = 0
                         )
                         trackChunksRead++
@@ -457,11 +504,12 @@ internal suspend fun ripTrack(
 
                         if (pendingChunk != null) {
                             val pChunk = pendingChunk!!
-                            val match = overlapVerifier.verifyOverlap(pChunk.overlapTail, currentChunk.overlapHead)
+                            val pChunkTail = boundaryVerifier.extractOverlapTail(pChunk.pcm)
+                            val match = boundaryVerifier.verifyOverlap(pChunkTail, currentChunk.overlapHead)
                             trackOverlapVerifications++
 
                             if (match) {
-                                AppLogger.d("RipManager", "overlap_match track=$trackNumber lba=${currentChunk.startLba} overlapStartLba=${pChunk.endLba - config.overlapSize} confidence=HIGH")
+                                AppLogger.d("RipManager", "overlap_match track=$trackNumber lba=${currentChunk.startLba} overlapStartLba=${pChunk.endLba - boundaryVerifier.overlapSizeSectors} confidence=HIGH")
                                 val fpWasEligible = fastPathEvaluator.state.eligible
                                 trackFastPathChunks++
                                 fastPathEvaluator.reportMatch(currentChunkConfidence)
@@ -473,15 +521,15 @@ internal suspend fun ripTrack(
                                     lbaStart = currentChunk.startLba,
                                     score = 1.0f
                                 ))
-                                committedPcm = overlapVerifier.commitVerifiedAudio(pChunk, isFinal = false)
+                                committedPcm = boundaryVerifier.commitVerifiedAudio(pChunk, isFinal = false)
 
                                 val trimmedSamples = (pChunk.pcm.size - committedPcm.size) / 4
                                 totalOverlapTrimmedSamples += trimmedSamples
-                                expectedTotalOverlapTrimmedSamples += overlapVerifier.overlapSizeBytes / 4
+                                expectedTotalOverlapTrimmedSamples += boundaryVerifier.overlapSizeBytes / 4
                             } else {
                                 trackOverlapFailures++
-                                metricsCollector.recordOverlapFailure(config.chunkSize)
-                                AppLogger.w("RipManager", "overlap_mismatch track=$trackNumber lba=${currentChunk.startLba} overlapStartLba=${pChunk.endLba - config.overlapSize}")
+                                metricsCollector.recordOverlapFailure(requestedChunkSize)
+                                AppLogger.w("RipManager", "overlap_mismatch track=$trackNumber lba=${currentChunk.startLba} overlapStartLba=${pChunk.endLba - boundaryVerifier.overlapSizeSectors}")
                                 logger.record(RipLogEvent.OverlapMismatchDetected(
                                     trackNumber = trackNumber,
                                     lbaStart = currentChunk.startLba,
@@ -494,8 +542,14 @@ internal suspend fun ripTrack(
                                 }
 
                                 trackRecoveryWindows++
-                                val recoveryResult = recoveryCoordinator.recover(
-                                    previousVerifiedChunk = pChunk,
+                                val activeCoordinator = if (boundaryVerifier === fastOverlapVerifier) fastRecoveryCoordinator else baseRecoveryCoordinator
+                                val pChunkForRecovery = if (pChunk.overlapTail.size == boundaryVerifier.overlapSizeBytes) {
+                                    pChunk
+                                } else {
+                                    pChunk.copy(overlapTail = pChunkTail)
+                                }
+                                val recoveryResult = activeCoordinator.recover(
+                                    previousVerifiedChunk = pChunkForRecovery,
                                     failedChunk = currentChunk,
                                     readChunk = { lba, count ->
                                         val newPcm = session.readSectors(lba, count)
@@ -506,8 +560,8 @@ internal suspend fun ripTrack(
                                                 startLba = lba,
                                                 endLba = lba + (newPcm.size / 2352),
                                                 pcm = newPcm,
-                                                overlapHead = overlapVerifier.extractOverlapHead(newPcm),
-                                                overlapTail = overlapVerifier.extractOverlapTail(newPcm),
+                                                overlapHead = boundaryVerifier.extractOverlapHead(newPcm),
+                                                overlapTail = boundaryVerifier.extractOverlapTail(newPcm),
                                                 rereadCount = 0
                                             )
                                         } else null
@@ -515,10 +569,11 @@ internal suspend fun ripTrack(
                                 )
 
                                 if (recoveryResult is RereadRecoveryResult.Failed) {
-                                    if (currentDriveSpeed != DriveSpeed.SPEED_2X) {
-                                        AppLogger.w("RipManager", "Persistent chunk failure at lba=${currentChunk.startLba}, reducing drive speed to 2×")
-                                        onSpeedReduced(DriveSpeed.SPEED_2X)
-                                        currentDriveSpeed = DriveSpeed.SPEED_2X
+                                    val nextSpeed = currentDriveSpeed.nextSlowerOrNull()
+                                    if (nextSpeed != null) {
+                                        AppLogger.w("RipManager", "Persistent chunk failure at lba=${currentChunk.startLba}, reducing drive speed to ${nextSpeed.label}")
+                                        onSpeedReduced(nextSpeed)
+                                        currentDriveSpeed = nextSpeed
                                         logger.record(RipLogEvent.DriveSpeedChanged(trackNumber, currentDriveSpeed, "persistent_chunk_failure lba=${currentChunk.startLba}"))
                                     }
                                 }
@@ -561,7 +616,7 @@ internal suspend fun ripTrack(
                                     }
                                     for (i in 0 until metadata.rereadAttempts) {
                                         trackEscalations++
-                                        metricsCollector.recordRereadEscalation(config.chunkSize)
+                                        metricsCollector.recordRereadEscalation(requestedChunkSize)
                                     }
                                     totalAttempts += metadata.rereadAttempts
                                     if (metadata.strategy == "overlap_recovery") {
@@ -673,12 +728,13 @@ internal suspend fun ripTrack(
                                 // Logging for driftEvent is handled directly in RereadEngine
 
                                 onProgress(sectorsRead.toFloat() / effectiveTotalSectors, currentConfidence, currentSuspiciousRegions)
+                                lastProgressEmitMs = android.os.SystemClock.elapsedRealtime()
 
-                                committedPcm = overlapVerifier.commitVerifiedAudio(pChunk, isFinal = false)
+                                committedPcm = boundaryVerifier.commitVerifiedAudio(pChunk, isFinal = false)
 
                                 val trimmedSamples = (pChunk.pcm.size - committedPcm.size) / 4
                                 totalOverlapTrimmedSamples += trimmedSamples
-                                expectedTotalOverlapTrimmedSamples += overlapVerifier.overlapSizeBytes / 4
+                                expectedTotalOverlapTrimmedSamples += boundaryVerifier.overlapSizeBytes / 4
                             }
                         }
 
@@ -688,7 +744,7 @@ internal suspend fun ripTrack(
                             val alignmentResult = alignmentValidator.validateBoundary(
                                 previousCommittedPcm = lastCommittedPcm,
                                 nextCommittedPcm = committedPcm,
-                                expectedTrimSamples = overlapVerifier.overlapSizeBytes / 4,
+                                expectedTrimSamples = boundaryVerifier.overlapSizeBytes / 4,
                                 actualTrimSamples = (pendingChunk!!.pcm.size - committedPcm.size) / 4
                             )
 
@@ -766,19 +822,22 @@ internal suspend fun ripTrack(
                         if (trackConfidence != currentConfidence) {
                             currentConfidence = trackConfidence
                             onProgress(sectorsRead.toFloat() / effectiveTotalSectors, currentConfidence, currentSuspiciousRegions)
+                            lastProgressEmitMs = android.os.SystemClock.elapsedRealtime()
                         }
 
                         pendingChunk = currentChunk
 
                         if (committedPcm != null && committedPcm.isNotEmpty()) {
                             val trimmed = if (isFirstSector && config.skipBytes > 0) committedPcm.copyOfRange(config.skipBytes, committedPcm.size) else committedPcm
-                            pcmChannel.send(trimmed)
+                            dispatchPcm(trimmed)
                             lastCommittedPcm = committedPcm
                             isFirstSector = false
                         }
 
                         val chunkSectors = currentChunk.pcm.size / 2352
-                        val overlapSectors = overlapVerifier.overlapSizeBytes / 2352
+                        val useFastPath = fastPathEvaluator.state.eligible && chunkSectors > fastOverlapVerifier.overlapSizeSectors
+                        val nextBoundaryVerifier = if (useFastPath) fastOverlapVerifier else baseOverlapVerifier
+                        val overlapSectors = nextBoundaryVerifier.overlapSizeBytes / 2352
                         val dynamicAdvance = maxOf(0, chunkSectors - overlapSectors)
                         val reachedTrackEnd = (currentChunk.endLba - firstLba) >= effectiveTotalSectors
                         val isShortRead = sectorsActuallyRead < sectorsToRead
@@ -789,22 +848,31 @@ internal suspend fun ripTrack(
 
                         if (isFinalChunk) {
                             if (pendingChunk != null) {
-                                val finalCommitted = overlapVerifier.commitVerifiedAudio(pendingChunk!!, isFinal = true)
+                                val finalCommitted = nextBoundaryVerifier.commitVerifiedAudio(pendingChunk!!, isFinal = true)
                                 if (finalCommitted.isNotEmpty()) {
                                     val trimmed = if (isFirstSector && config.skipBytes > 0) finalCommitted.copyOfRange(config.skipBytes, finalCommitted.size) else finalCommitted
-                                    pcmChannel.send(trimmed)
+                                    dispatchPcm(trimmed)
                                     lastCommittedPcm = finalCommitted
                                     isFirstSector = false
                                 }
                                 pendingChunk = null
                             }
                             sectorsRead += sectorsActuallyRead
+                            onProgress(sectorsRead.toFloat() / effectiveTotalSectors, currentConfidence, currentSuspiciousRegions)
+                            lastProgressEmitMs = android.os.SystemClock.elapsedRealtime()
                         } else {
+                            pendingBoundaryVerifier = nextBoundaryVerifier
+                            currentChunkSize = if (useFastPath) fastPathChunkLimit else config.chunkSize
                             advanceSize = dynamicAdvance
                             sectorsRead += advanceSize
+                            val nowMs = android.os.SystemClock.elapsedRealtime()
+                            if (lastProgressEmitMs == 0L || (nowMs - lastProgressEmitMs) >= PROGRESS_EMIT_INTERVAL_MS) {
+                                onProgress(sectorsRead.toFloat() / effectiveTotalSectors, currentConfidence, currentSuspiciousRegions)
+                                lastProgressEmitMs = nowMs
+                            }
                         }
                     } else {
-                        metricsCollector.recordTransportFailure(config.chunkSize)
+                        metricsCollector.recordTransportFailure(requestedChunkSize)
                         logger.record(RipLogEvent.TransportAnomaly(
                             trackNumber = trackNumber,
                             anomalyType = "TRANSPORT_FAILURE",
@@ -840,8 +908,6 @@ internal suspend fun ripTrack(
                             "(${sectorsRead}/${effectiveTotalSectors} sectors, track $trackNumber)"
                         ) // see UsbReadSession.MAX_RETRIES
                     }
-
-                    onProgress(sectorsRead.toFloat() / effectiveTotalSectors, currentConfidence, currentSuspiciousRegions)
                 }
 
                         if (isCancelled()) {
@@ -858,11 +924,11 @@ internal suspend fun ripTrack(
                                     throw java.io.IOException("Failed to read overshoot sector ${lbaStart + totalSectors - toc.pregapOffset} after 3 attempts") // see UsbReadSession.MAX_RETRIES
                                 }
                                 val toFeed = overreadPcm.copyOfRange(0, config.skipBytes)
-                                pcmChannel.send(toFeed)
+                                dispatchPcm(toFeed)
                                 overreadBuffer = overreadPcm.copyOfRange(config.skipBytes, overreadPcm.size)
                             } else {
                                 val silence = ByteArray(config.skipBytes)
-                                pcmChannel.send(silence)
+                                dispatchPcm(silence)
                                 overreadBuffer = null
                             }
                         } else {
@@ -871,17 +937,24 @@ internal suspend fun ripTrack(
 
                         if (isLastTrack && config.tocOffset > 0) {
                             val silence = ByteArray(config.tocOffset * 2352)
-                            pcmChannel.send(silence)
+                            dispatchPcm(silence)
                         }
 
                         pcmChannel.close()
+                        analyserChannel.close()
                         consumerJob.join()
+                        analyserJob.join()
                         null
                     } finally {
                         pcmChannel.close()
+                        analyserChannel.close()
                         if (consumerJob.isActive) {
                             pcmChannel.cancel()
                             consumerJob.cancelAndJoin()
+                        }
+                        if (analyserJob.isActive) {
+                            analyserChannel.cancel()
+                            analyserJob.cancelAndJoin()
                         }
                     }
                 }
@@ -1083,21 +1156,29 @@ internal suspend fun ripTrack(
         val driveFirmware = DeviceStateManager.driveStatus.value.info?.firmware
 
         var speedCmd: SetCdSpeedCommand? = null
-        var currentDriveSpeed = DriveSpeed.SPEED_4X
+        var currentDriveSpeed = DriveSpeed.SPEED_MAX
         val transport = DeviceStateManager.getTransport()
         val outEndpoint = DeviceStateManager.getOutEndpoint()
         val inEndpoint = DeviceStateManager.getInEndpoint()
         if (transport != null && (transport is VirtualEndpointlessTransport || (outEndpoint != null && inEndpoint != null))) {
             speedCmd = SetCdSpeedCommand(transport, outEndpoint, inEndpoint)
-            val ok = speedCmd.execute(DriveSpeed.SPEED_4X)
-            AppLogger.i("RipManager", "Drive speed set to 4× (705 KB/s): success=$ok")
+            val preferredSpeeds = listOf(DriveSpeed.SPEED_MAX, DriveSpeed.SPEED_16X, DriveSpeed.SPEED_8X, DriveSpeed.SPEED_4X)
+            var appliedSpeed: DriveSpeed? = null
+            for (candidate in preferredSpeeds) {
+                if (speedCmd.execute(candidate)) {
+                    appliedSpeed = candidate
+                    break
+                }
+            }
+            currentDriveSpeed = appliedSpeed ?: DriveSpeed.SPEED_MAX
+            AppLogger.i("RipManager", "Drive speed set to ${currentDriveSpeed.label} (${currentDriveSpeed.kbps} KB/s): supported=${appliedSpeed != null}")
         } else {
             AppLogger.w("RipManager", "Could not set drive speed: transport or endpoints unavailable")
         }
 
         val onSpeedReduced: (DriveSpeed) -> Unit = { newSpeed ->
             val ok = speedCmd?.execute(newSpeed) ?: false
-            AppLogger.w("RipManager", "Drive speed reduced to 2× (352 KB/s): success=$ok")
+            AppLogger.w("RipManager", "Drive speed reduced to ${newSpeed.label} (${newSpeed.kbps} KB/s): success=$ok")
             currentDriveSpeed = newSpeed
         }
 

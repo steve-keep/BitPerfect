@@ -142,6 +142,24 @@ class FlacEncoderTest {
     }
 
     @Test
+    fun encode_multipleChunksWithoutEos_completesWithoutPollingDelay() {
+        val pcmChunk = ByteArray(16384) { (it and 0xFF).toByte() }
+        val outputStream = ByteArrayOutputStream()
+        val encoder = FlacEncoder(outputStream, writeHeader = true)
+
+        val startTime = System.currentTimeMillis()
+        repeat(60) {
+            encoder.encode(pcmChunk)
+        }
+        encoder.stop()
+        val elapsed = System.currentTimeMillis() - startTime
+
+        // Previously 60 chunks with 10ms dequeueOutputBuffer timeouts incurred >600ms of pure sleeps
+        assertTrue("Expected fast non-blocking encoding for 60 chunks, took ${elapsed}ms", elapsed < 450)
+        assertTrue("Expected encoded bytes written", outputStream.size() > 0)
+    }
+
+    @Test
     fun writeHeader_false_producesNoFlacMarker() {
         val pcmData = ByteArray(16384)
         val outputStream = ByteArrayOutputStream()

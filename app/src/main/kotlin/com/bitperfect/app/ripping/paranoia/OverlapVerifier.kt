@@ -1,7 +1,7 @@
 package com.bitperfect.app.ripping.paranoia
 
 class OverlapVerifier(
-    private val overlapSizeSectors: Int = 6
+    val overlapSizeSectors: Int = 6
 ) {
     val overlapSizeBytes = overlapSizeSectors * 2352
 

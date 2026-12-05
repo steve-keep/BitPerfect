@@ -36,7 +36,7 @@ class UsbReadSession private constructor(
     )
 
     /**
-     * Requests a target read speed from the drive (4x initial, 2x fallback on persistent jitter).
+     * Requests a target read speed from the drive (max initial, stepping down on persistent jitter).
      */
     fun setSpeed(speed: DriveSpeed): Boolean = speedCmd?.execute(speed) ?: false
 

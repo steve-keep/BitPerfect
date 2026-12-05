@@ -100,6 +100,18 @@ class ForensicRipLoggerTest {
         ))
 
         logger.record(RipLogEvent.DriveSpeedChanged(
+            trackNumber = null,
+            speed = com.bitperfect.app.usb.DriveSpeed.SPEED_MAX,
+            reason = "rip_start"
+        ))
+
+        logger.record(RipLogEvent.DriveSpeedChanged(
+            trackNumber = 2,
+            speed = com.bitperfect.app.usb.DriveSpeed.SPEED_8X,
+            reason = "persistent_chunk_failure at lba=100"
+        ))
+
+        logger.record(RipLogEvent.DriveSpeedChanged(
             trackNumber = 2,
             speed = com.bitperfect.app.usb.DriveSpeed.SPEED_2X,
             reason = "persistent_chunk_failure at lba=12345"
@@ -179,6 +191,8 @@ class ForensicRipLoggerTest {
         assertTrue(output.contains("Confidence: MEDIUM"))
         assertTrue(output.contains("Rereads: 4"))
         assertTrue(output.contains("AccurateRip: MISMATCH"))
+        assertTrue(output.contains("Drive speed             : max"))
+        assertTrue(output.contains("Drive speed             : 8x (reduced due to persistent read failure at LBA 100)"))
         assertTrue(output.contains("Drive speed             : 2x (reduced due to persistent read failure at LBA 12345)"))
         assertTrue(output.contains("Drive speed             : 4x (reduced due to persistent read failure at unknown LBA)"))
     }
