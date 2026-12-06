@@ -32,4 +32,12 @@
     <string name="auto_search_group_artists">Artists</string>
     <string name="auto_search_group_albums">Albums</string>
     <string name="auto_search_group_songs">Songs</string>
+    <string name="settings_clear_drive_cache_title">Clear drive detection cache</string>
+    <string name="settings_clear_drive_cache_empty">No cached drive profiles saved</string>
+    <plurals name="settings_clear_drive_cache_count">
+        <item quantity="one">%1$d cached drive profile — tap to clear and re-probe</item>
+        <item quantity="other">%1$d cached drive profiles — tap to clear and re-probe</item>
+    </plurals>
+    <string name="settings_clear_drive_cache_toast_cleared">Drive detection cache cleared</string>
+    <string name="settings_clear_drive_cache_toast_empty">Drive detection cache is already empty</string>
 </resources>

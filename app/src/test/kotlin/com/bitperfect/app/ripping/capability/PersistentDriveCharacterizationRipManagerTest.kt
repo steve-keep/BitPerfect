@@ -314,7 +314,7 @@ class PersistentDriveCharacterizationRipManagerTest {
     }
 
     @Test
-    fun `startRipping downgrades cached profile and re-rips with paranoia on AccurateRip track mismatch`() = runBlocking {
+    fun `startRipping re-rips with paranoia locked off on AccurateRip DB mismatch without poisoning healthy profile or double-counting reads`() = runBlocking {
         val toc = DiscToc(
             tracks = listOf(TocEntry(trackNumber = 1, lba = 150)),
             pregapOffset = 0,
@@ -380,9 +380,104 @@ class PersistentDriveCharacterizationRipManagerTest {
             transport.readCdCommandCount > baselineReadCallsPerSinglePass
         )
 
+        // Check rip log to confirm fast-path stayed disabled during paranoia retry (1 revocation, 0 fast-path chunks)
+        // and streamingReads were not double-counted.
+        val logFile = File(tempOutputRoot, "bitperfect-rip-log.txt")
+        assertTrue("Expected forensic rip log to be written", logFile.exists())
+        val logText = logFile.readText()
+        assertTrue("Expected exactly 1 revocation in paranoia retry log:\n$logText", logText.contains("Revocations: 1"))
+        assertTrue("Expected 0 fast-path chunks during paranoia retry:\n$logText", logText.contains("Fast-Path Chunks: 0"))
+        assertTrue("Expected single-pass read count (<= 13) in Reads Analysed:\n$logText", logText.contains("Reads Analysed: 12") || logText.contains("Reads Analysed: 13"))
+
+        // Pass 1 & Pass 2 produced identical checksums with zero hardware errors -> healthy profile must not be poisoned
         val updatedProfile = profileRepo.getProfile("VIRTUAL", "CD-ROM SIMULATOR", "1.00")
         assertNotNull(updatedProfile)
-        assertTrue("Profile must be marked unstableSeeking after AccurateRip mismatch", updatedProfile!!.unstableSeeking)
+        assertFalse("Clean AccurateRip DB mismatch must not poison drive profile as unstableSeeking", updatedProfile!!.unstableSeeking)
+        assertEquals(32, updatedProfile.preferredReadSize)
+    }
+
+    @Test
+    fun `startRipping downgrades cached profile when paranoia retry detects different checksum from fast-path`() = runBlocking {
+        val totalSectors = 120
+        val toc = DiscToc(
+            tracks = listOf(TocEntry(trackNumber = 1, lba = 150)),
+            pregapOffset = 0,
+            leadOutLba = 150 + totalSectors
+        )
+        val metadata = DiscMetadata(albumTitle = "Album", artistName = "Artist", trackTitles = listOf("Track 1"), mbReleaseId = "")
+        val profileRepo = DefaultDriveProfileRepository(context)
+        profileRepo.saveProfile(
+            DriveProfile(
+                vendor = "ASUS",
+                model = "BW-16D1HT",
+                firmware = "3.10",
+                preferredReadSize = 32,
+                maxReliableReadSize = 32,
+                supportsStreaming = true,
+                likelyCachesAudio = false,
+                stableLargeReads = true,
+                unstableSeeking = false,
+                retrySuccessRate = 0.0f,
+                overlapInstabilityRate = 0.0f,
+                c2PointersSupported = false
+            )
+        )
+
+        val mismatchPressing = AccurateRipDiscPressing(
+            discId1 = 111L,
+            discId2 = 222L,
+            tracks = mapOf(
+                1 to AccurateRipTrackMetadata(
+                    crcV1 = 0xDEADBEEFL,
+                    crcV2 = 0xCAFEBABEL,
+                    confidence = 5
+                )
+            )
+        )
+
+        val session = mock(UsbReadSession::class.java)
+        `when`(session.readSectors(anyInt(), anyInt())).thenAnswer { inv ->
+            val lba = inv.getArgument<Int>(0)
+            val sectors = inv.getArgument<Int>(1)
+            // Simulate fast-path >16 sector read returning silently altered byte vs 16-sector paranoia read
+            val overrideByte = if (sectors > 16) 0x55.toByte() else null
+            deterministicPcm(lba, sectors, overrideByte)
+        }
+
+        val manager = RipManager(
+            context = context,
+            outputFolderUriString = Uri.fromFile(tempOutputRoot).toString(),
+            toc = toc,
+            metadata = metadata,
+            expectedChecksums = listOf(mismatchPressing),
+            artworkBytes = null,
+            driveVendor = "ASUS",
+            driveProduct = "BW-16D1HT",
+            initialTracks = listOf(1),
+            driveFirmware = "3.10",
+            driveProfileRepository = profileRepo
+        ).apply {
+            directoryResolver = DirectoryResolver { _, _ -> DocumentFile.fromFile(tempOutputRoot) }
+        }
+
+        manager.startRipping(session)
+
+        val updatedProfile = profileRepo.getProfile("ASUS", "BW-16D1HT", "3.10")
+        assertNotNull(updatedProfile)
+        assertTrue("Checksum discrepancy between fast-path and paranoia must downgrade profile", updatedProfile!!.unstableSeeking)
         assertEquals(16, updatedProfile.preferredReadSize)
+    }
+
+    @Test
+    fun `FastPathEvaluator lockDisabled prevents promotion even after repeated overlap matches`() {
+        val evaluator = com.bitperfect.app.ripping.paranoia.fastpath.FastPathEvaluator(
+            initiallyPromoted = true,
+            lockDisabled = true
+        )
+        assertFalse(evaluator.state.eligible)
+        evaluator.promoteFromCachedProfile()
+        assertFalse(evaluator.state.eligible)
+        repeat(10) { evaluator.reportMatch() }
+        assertFalse(evaluator.state.eligible)
     }
 }

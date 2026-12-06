@@ -143,4 +143,68 @@ class TrackListScreenTest {
         composeTestRule.onNode(androidx.compose.ui.test.hasContentDescription("Pause")).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasContentDescription("Play")).assertDoesNotExist()
     }
+
+    @Test
+    fun trackListScreen_showsHeaderRipStatusText_belowProgressBar_whenRipping() {
+        val application = RuntimeEnvironment.getApplication()
+        val fakeFactory = object : com.bitperfect.app.player.PlayerRepository.MediaControllerFactory {
+            override fun build(context: android.content.Context, token: androidx.media3.session.SessionToken) =
+                com.google.common.util.concurrent.Futures.immediateFuture(org.mockito.Mockito.mock(androidx.media3.session.MediaController::class.java))
+        }
+        val playerRepo = com.bitperfect.app.player.PlayerRepository(application, fakeFactory)
+        val viewModel = AppViewModel(application, playerRepo, fakeOutputRepository(application, playerRepo))
+
+        viewModel._trackListViewState.value = TrackListViewState(
+            title = "ANThology",
+            artistName = "Alien Ant Farm",
+            coverArtUrl = null,
+            tracks = listOf(
+                com.bitperfect.app.library.TrackInfo(
+                    id = 1L,
+                    title = "Courage",
+                    artist = "Alien Ant Farm",
+                    albumTitle = "ANThology",
+                    durationMs = 210000L,
+                    trackNumber = 1,
+                    filePath = null,
+                    dataPath = null,
+                    albumId = -1L
+                )
+            ),
+            isCdMode = true
+        )
+        viewModel._ripStates.value = mapOf(
+            1 to com.bitperfect.app.usb.TrackRipState(
+                trackNumber = 1,
+                status = com.bitperfect.app.usb.RipStatus.RIPPING,
+                progress = 0.42f
+            )
+        )
+        val ripRepository = com.bitperfect.app.usb.RipRepository.getInstance()
+        ripRepository.setIsRipping(true)
+        ripRepository.updateRipStatusMessage("Analysing drive cache geometry…")
+
+        try {
+            composeTestRule.setContent {
+                com.bitperfect.app.ui.theme.BitPerfectTheme {
+                    TrackListScreen(
+                        viewModel = viewModel,
+                        onShareRipInfo = {},
+                        onNavigateBack = {}
+                    )
+                }
+            }
+
+            composeTestRule.waitForIdle()
+            composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("header_rip_status_text")).assertExists()
+            composeTestRule.onNodeWithText("Analysing drive cache geometry…").assertIsDisplayed()
+
+            ripRepository.updateRipStatusMessage("Ripping track 1 of 1: Courage (42%)")
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithText("Ripping track 1 of 1: Courage (42%)").assertIsDisplayed()
+        } finally {
+            ripRepository.setIsRipping(false)
+            ripRepository.clearResults()
+        }
+    }
 }

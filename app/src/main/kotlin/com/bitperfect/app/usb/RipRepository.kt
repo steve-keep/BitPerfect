@@ -26,6 +26,9 @@ class RipRepository private constructor() {
     private val _isRipping = MutableStateFlow(false)
     val isRipping: StateFlow<Boolean> = _isRipping.asStateFlow()
 
+    private val _ripStatusMessage = MutableStateFlow<String?>(null)
+    val ripStatusMessage: StateFlow<String?> = _ripStatusMessage.asStateFlow()
+
     var pendingRipParameters: RipParameters? = null
 
     // For queueing new tracks if already ripping
@@ -40,8 +43,15 @@ class RipRepository private constructor() {
         _ripStates.value = states
     }
 
+    fun updateRipStatusMessage(message: String?) {
+        _ripStatusMessage.value = message
+    }
+
     fun setIsRipping(isRipping: Boolean) {
         _isRipping.value = isRipping
+        if (!isRipping) {
+            _ripStatusMessage.value = null
+        }
     }
 
     fun queueTrack(trackNumber: Int) {
@@ -63,6 +73,7 @@ class RipRepository private constructor() {
     fun clearResults() {
         if (_isRipping.value) return
         _ripStates.value = emptyMap()
+        _ripStatusMessage.value = null
     }
 
     companion object {

@@ -12,6 +12,8 @@ interface DriveProfileRepository {
     fun getProfile(vendorId: String, productId: String, productRevision: String?): DriveProfile? =
         getProfile(DriveProfile.buildCompositeKey(vendorId, productId, productRevision))
     fun saveProfile(profile: DriveProfile)
+    fun getProfileCount(): Int = 0
+    fun clearAllProfiles(): Int = 0
 }
 
 class DefaultDriveProfileRepository(
@@ -140,6 +142,22 @@ class DefaultDriveProfileRepository(
         } catch (e: Exception) {
             AppLogger.e(TAG, "Failed to save profile for $compositeKey", e)
         }
+    }
+
+    override fun getProfileCount(): Int =
+        directory.listFiles { file -> file.isFile && file.name.endsWith(".json") }?.size ?: 0
+
+    override fun clearAllProfiles(): Int {
+        val files = directory.listFiles { file -> file.isFile && file.name.endsWith(".json") }
+            ?: return 0
+        var deletedCount = 0
+        for (file in files) {
+            if (file.delete()) {
+                deletedCount++
+            }
+        }
+        AppLogger.d(TAG, "Cleared $deletedCount cached drive profile(s)")
+        return deletedCount
     }
 
     private fun resolveDriveOffset(vendor: String, model: String, firmware: String?): Int? {

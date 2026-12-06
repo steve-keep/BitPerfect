@@ -119,6 +119,16 @@ class RipService : Service() {
 
         repository.setIsRipping(true)
         repository.updateRipStates(manager.trackStates.value)
+        repository.updateRipStatusMessage(manager.statusMessage.value)
+
+        // Forward granular phase status messages to RipRepository
+        scope.launch {
+            manager.statusMessage.collect { message ->
+                if (repository.isRipping.value) {
+                    repository.updateRipStatusMessage(message)
+                }
+            }
+        }
 
         // Launch the actual ripping process
         scope.launch {

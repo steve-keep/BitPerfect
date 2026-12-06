@@ -12,10 +12,14 @@ import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.Report
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.*
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import com.bitperfect.app.R
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -60,6 +64,7 @@ fun SettingsScreen(
 
     val prefs = context.getSharedPreferences("crash_prefs", Context.MODE_PRIVATE)
     var lastCrash by remember { mutableStateOf(prefs.getString("last_crash", null)) }
+    var cachedDriveProfileCount by remember { mutableIntStateOf(viewModel.getCachedDriveProfileCount()) }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -409,6 +414,53 @@ fun SettingsScreen(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                }
+
+                val clearCacheClearedMsg = stringResource(R.string.settings_clear_drive_cache_toast_cleared)
+                val clearCacheEmptyMsg = stringResource(R.string.settings_clear_drive_cache_toast_empty)
+                val clearCacheSubtitle = if (cachedDriveProfileCount > 0) {
+                    pluralStringResource(R.plurals.settings_clear_drive_cache_count, cachedDriveProfileCount, cachedDriveProfileCount)
+                } else {
+                    stringResource(R.string.settings_clear_drive_cache_empty)
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("clear_drive_cache_button")
+                        .clickable {
+                            val cleared = viewModel.clearDriveDetectionCache()
+                            cachedDriveProfileCount = viewModel.getCachedDriveProfileCount()
+                            val toastText = if (cleared > 0) clearCacheClearedMsg else clearCacheEmptyMsg
+                            android.widget.Toast.makeText(context, toastText, android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                        .padding(horizontal = 24.dp, vertical = 12.dp),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.DeleteSweep,
+                        contentDescription = stringResource(R.string.settings_clear_drive_cache_title),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Spacer(modifier = Modifier.width(16.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.settings_clear_drive_cache_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = clearCacheSubtitle,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 if (lastCrash != null) {

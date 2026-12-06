@@ -178,4 +178,39 @@ class DriveProfileRepositoryTest {
         // Different PCM rereads yet zeroed C2 (false-negative silent bridge) rejected
         assertFalse(C2CapabilityAnalyzer.evaluateProbe(true, cleanPcm, zeroC2, otherPcm, zeroC2))
     }
+
+    @Test
+    fun `getProfileCount and clearAllProfiles remove cached drive profiles`() {
+        val offsetRepo = DriveOffsetRepository(context)
+        offsetRepo.saveCalibratedOffset("ASUS", "SDRW-08D2S-U", "A814", 6)
+        val repo = DefaultDriveProfileRepository(context, offsetRepo)
+
+        assertEquals(0, repo.getProfileCount())
+
+        val profile1 = DriveProfile(
+            vendor = "ASUS",
+            model = "SDRW-08D2S-U",
+            firmware = "A814",
+            preferredReadSize = 26,
+            maxReliableReadSize = 26,
+            supportsStreaming = true,
+            likelyCachesAudio = true,
+            stableLargeReads = true,
+            unstableSeeking = false,
+            retrySuccessRate = 0f,
+            overlapInstabilityRate = 0f
+        )
+        val profile2 = profile1.copy(vendor = "LG", model = "BP60NB10", firmware = "1.02")
+
+        repo.saveProfile(profile1)
+        repo.saveProfile(profile2)
+        assertEquals(2, repo.getProfileCount())
+
+        val cleared = repo.clearAllProfiles()
+        assertEquals(2, cleared)
+        assertEquals(0, repo.getProfileCount())
+        assertNull(repo.getProfile("ASUS", "SDRW-08D2S-U", "A814"))
+        // Manual/calibrated read offsets must remain preserved when clearing drive characterization cache
+        assertEquals(6, offsetRepo.findOffset("ASUS", "SDRW-08D2S-U", "A814")?.offset)
+    }
 }

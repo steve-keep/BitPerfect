@@ -4,9 +4,10 @@ import com.bitperfect.core.utils.AppLogger
 import com.bitperfect.app.ripping.paranoia.RipConfidence
 
 class FastPathEvaluator(
-    initiallyPromoted: Boolean = false
+    initiallyPromoted: Boolean = false,
+    private val lockDisabled: Boolean = false
 ) {
-    var state = if (initiallyPromoted) {
+    var state = if (initiallyPromoted && !lockDisabled) {
         FastPathState(
             stableChunkCount = 3,
             consecutiveImmediateMatches = 3,
@@ -19,6 +20,7 @@ class FastPathEvaluator(
         private set
 
     fun promoteFromCachedProfile() {
+        if (lockDisabled) return
         val wasEligible = state.eligible
         state = state.copy(
             stableChunkCount = maxOf(state.stableChunkCount, 3),
@@ -32,6 +34,7 @@ class FastPathEvaluator(
     }
 
     fun reportMatch(confidence: RipConfidence = RipConfidence.HIGH) {
+        if (lockDisabled) return
         if (confidence != RipConfidence.HIGH) {
             reportConfidenceDowngrade()
             return

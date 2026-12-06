@@ -329,6 +329,7 @@ fun AlbumHeader(
     isCdMode: Boolean = false,
     isRipping: Boolean = false,
     overallProgress: Float = 0f,
+    ripStatusText: String? = null,
     isFullyVerified: Boolean = false,
     isMissingTracks: Boolean = false,
     isAlbumPlaying: Boolean = false,
@@ -476,26 +477,39 @@ fun AlbumHeader(
             )
             Spacer(modifier = Modifier.height(24.dp))
             if (isRipping) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    LinearProgressIndicator(
-                        progress = { overallProgress },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(8.dp)
-                            .clip(RoundedCornerShape(4.dp)),
-                        color = primaryColor,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                    Spacer(modifier = Modifier.width(16.dp))
-                    IconButton(onClick = onStopRipClick) {
-                        Icon(
-                            imageVector = Icons.Default.Clear,
-                            contentDescription = "Stop Rip",
-                            tint = Color.White
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        LinearProgressIndicator(
+                            progress = { overallProgress },
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = primaryColor,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant
+                        )
+                        Spacer(modifier = Modifier.width(16.dp))
+                        IconButton(onClick = onStopRipClick) {
+                            Icon(
+                                imageVector = Icons.Default.Clear,
+                                contentDescription = "Stop Rip",
+                                tint = Color.White
+                            )
+                        }
+                    }
+                    if (!ripStatusText.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = ripStatusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xB3FFFFFF),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.testTag("header_rip_status_text")
                         )
                     }
                 }

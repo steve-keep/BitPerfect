@@ -1,0 +1,657 @@
+BitPerfect Forensic Rip Log
+================================
+
+Session
+-------
+Timestamp: 2026-12-06T21:08:56.547722Z
+Application: BitPerfect 1.0.774
+
+Album: ANThology
+Artist: Alien Ant Farm
+
+Mode: Secure
+Chunk Size: 16 sectors
+Overlap Size: 6 sectors
+
+Drive
+-----
+Vendor: ASUS
+Model: SDRW-08D2S-U
+Firmware: A814
+Drive speed             : max
+
+Drive Intelligence
+------------------
+
+[US-012]
+Cache Status: CACHE_CONFIRMED
+Read-Ahead Cache: 64 sectors
+Cache Flush Threshold: 64 sectors
+Confidence: MEDIUM
+Suspicion Score: 0.80
+Identical Rereads: 2
+
+[US-013]
+Streaming: STABLE_STREAMING
+Reads Analysed: 46844
+Stall Events: 1
+Longest Stall: 27095.0ms
+
+[US-014]
+Preferred Read Size: 16
+Max Reliable Size: 26
+
+Size Testing
+------------
+16 sectors : PASS
+26 sectors : PASS
+32 sectors : FAIL
+
+[US-015]
+Drive Key: asus:sdrw-08d2s-u:a814
+Supports Streaming: Yes
+Likely Caches Audio: Yes
+Stable Large Reads: Yes
+Unstable Seeking: Yes
+C2 Pointers Supported: Yes
+
+Track 01
+--------
+LBA Range     150 → 15942
+Sectors       15792 expected  /  15792 read
+Duration      03:30 ripped  /  03:30 expected
+Extraction speed 2.7 X
+
+Confidence: HIGH
+AccurateRip: VERIFIED (v2, confidence 13)
+Computed Hash (v1): 0x2C99FA81
+Computed Hash (v2): 0xE3AF7FBA
+Expected Hashes (v1): [0x00325A12, 0x57615B7F, 0x00000000]
+Expected Hashes (v2): [0x2C99FA81, 0xE3AF7FBA, 0xE4E031EE]
+
+Verification
+------------
+Chunks Read: 661
+Overlap Verifications: 660
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 659
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 657
+Revocations: 0
+
+Track 02
+--------
+LBA Range     15942 → 30617
+Sectors       14675 expected  /  14675 read
+Duration      03:15 ripped  /  03:15 expected
+Extraction speed 2.3 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0xAB8464C7
+Computed Hash (v2): 0x87F2B333
+Expected Hashes (v1): [0xD23FB15C, 0x002245A8, 0x00000000]
+Expected Hashes (v2): [0x87F2B333, 0xAB8464C7, 0x244F9FBE]
+
+Verification
+------------
+Chunks Read: 1467
+Overlap Verifications: 1466
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 1465
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 1463
+Revocations: 2
+
+Track 03
+--------
+LBA Range     30617 → 50747
+Sectors       20130 expected  /  20130 read
+Duration      04:28 ripped  /  04:28 expected
+Extraction speed 2.5 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0x10CD2E5F
+Computed Hash (v2): 0x648508DF
+Expected Hashes (v1): [0x546F9F1D, 0x35E57415, 0x00000000]
+Expected Hashes (v2): [0x648508DF, 0x10CD2E5F, 0x9990BD9B]
+
+Verification
+------------
+Chunks Read: 2013
+Overlap Verifications: 2012
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 2011
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 2009
+Revocations: 2
+
+Track 04
+--------
+LBA Range     50747 → 66160
+Sectors       15413 expected  /  15413 read
+Duration      03:25 ripped  /  03:25 expected
+Extraction speed 2.7 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0x4AD60FD8
+Computed Hash (v2): 0xA04D0829
+Expected Hashes (v1): [0x8D98C907, 0x4FA464BF, 0x00000000]
+Expected Hashes (v2): [0xA04D0829, 0x4AD60FD8, 0xAE322BBE]
+
+Verification
+------------
+Chunks Read: 1541
+Overlap Verifications: 1540
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 1539
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 1537
+Revocations: 2
+
+Track 05
+--------
+LBA Range     66160 → 85307
+Sectors       19147 expected  /  19147 read
+Duration      04:15 ripped  /  04:15 expected
+Extraction speed 2.9 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0x57B364F4
+Computed Hash (v2): 0xB9B14527
+Expected Hashes (v1): [0x0897CB9A, 0x965D7D01, 0x00000000]
+Expected Hashes (v2): [0xB9B14527, 0x57B364F4, 0x155FD59E]
+
+Verification
+------------
+Chunks Read: 1914
+Overlap Verifications: 1913
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 1912
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 1910
+Revocations: 2
+
+Track 06
+--------
+LBA Range     85307 → 100017
+Sectors       14710 expected  /  14710 read
+Duration      03:16 ripped  /  03:16 expected
+Extraction speed 3.0 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0x14696A9F
+Computed Hash (v2): 0x5EA726C9
+Expected Hashes (v1): [0xC9A10D8E, 0x1B2CB67D, 0x00000000]
+Expected Hashes (v2): [0x5EA726C9, 0x14696A9F, 0xBC042E87]
+
+Verification
+------------
+Chunks Read: 1471
+Overlap Verifications: 1470
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 1469
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 1467
+Revocations: 2
+
+Track 07
+--------
+LBA Range     100017 → 122137
+Sectors       22120 expected  /  22120 read
+Duration      04:54 ripped  /  04:54 expected
+Extraction speed 3.2 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0x216EE072
+Computed Hash (v2): 0x8DD04C90
+Expected Hashes (v1): [0xE989A284, 0xA1486D46, 0x00000000]
+Expected Hashes (v2): [0x8DD04C90, 0x216EE072, 0xD329B25A]
+
+Verification
+------------
+Chunks Read: 2212
+Overlap Verifications: 2211
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 2210
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 2208
+Revocations: 2
+
+Track 08
+--------
+LBA Range     122137 → 139942
+Sectors       17805 expected  /  17805 read
+Duration      03:57 ripped  /  03:57 expected
+Extraction speed 3.4 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0xD91D31EA
+Computed Hash (v2): 0xDCCC5125
+Expected Hashes (v1): [0xA08690D1, 0x7EEDA4E2, 0x00000000]
+Expected Hashes (v2): [0xDCCC5125, 0xD91D31EA, 0xD423A0B6]
+
+Verification
+------------
+Chunks Read: 1780
+Overlap Verifications: 1779
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 1778
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 1776
+Revocations: 2
+
+Track 09
+--------
+LBA Range     139942 → 155087
+Sectors       15145 expected  /  15145 read
+Duration      03:21 ripped  /  03:21 expected
+Extraction speed 3.5 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0x7BFD0336
+Computed Hash (v2): 0xE61FF870
+Expected Hashes (v1): [0x6727BE7B, 0x9B3E1FC0, 0x00000000]
+Expected Hashes (v2): [0xE61FF870, 0x7BFD0336, 0x2C79E5C8]
+
+Verification
+------------
+Chunks Read: 1514
+Overlap Verifications: 1513
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 1512
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 1510
+Revocations: 2
+
+Track 10
+--------
+LBA Range     155087 → 173825
+Sectors       18738 expected  /  18738 read
+Duration      04:09 ripped  /  04:09 expected
+Extraction speed 3.6 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0x48E2D011
+Computed Hash (v2): 0x2D6AA68C
+Expected Hashes (v1): [0x5DE2DC13, 0x6AECE300, 0x00000000]
+Expected Hashes (v2): [0x2D6AA68C, 0x48E2D011, 0xFA8C1009]
+
+Verification
+------------
+Chunks Read: 1874
+Overlap Verifications: 1873
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 1872
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 1870
+Revocations: 2
+
+Track 11
+--------
+LBA Range     173825 → 194375
+Sectors       20550 expected  /  20550 read
+Duration      04:34 ripped  /  04:34 expected
+Extraction speed 3.8 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0x17E56D75
+Computed Hash (v2): 0xA99A6C41
+Expected Hashes (v1): [0xA799E582, 0x236FE185, 0x00000000]
+Expected Hashes (v2): [0xA99A6C41, 0x17E56D75, 0xC2AB7F91]
+
+Verification
+------------
+Chunks Read: 2055
+Overlap Verifications: 2054
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 2053
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 2051
+Revocations: 2
+
+Track 12
+--------
+LBA Range     194375 → 210070
+Sectors       15695 expected  /  15695 read
+Duration      03:29 ripped  /  03:29 expected
+Extraction speed 3.9 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0xCF8AF42E
+Computed Hash (v2): 0x07097446
+Expected Hashes (v1): [0x6E26C680, 0xC9948723, 0x00000000]
+Expected Hashes (v2): [0x07097446, 0xCF8AF42E, 0x7A51AC1A]
+
+Verification
+------------
+Chunks Read: 1569
+Overlap Verifications: 1568
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 1567
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 1565
+Revocations: 2
+
+Track 13
+--------
+LBA Range     210070 → 251150
+Sectors       41080 expected  /  41080 read
+Duration      09:07 ripped  /  09:07 expected
+Extraction speed 4.1 X
+
+Confidence: HIGH
+AccurateRip: MISMATCH
+Computed Hash (v1): 0x2FA29B99
+Computed Hash (v2): 0x1DC18E9E
+Expected Hashes (v1): [0xDDD19D45, 0x7A0673E3, 0x00000000]
+Expected Hashes (v2): [0x1DC18E9E, 0x2FA29B99, 0x9A52A58B]
+
+Verification
+------------
+Chunks Read: 4108
+Overlap Verifications: 4107
+Overlap Failures: 0
+
+Recovery
+--------
+Rereads: 0
+Recovery Windows: 0
+Escalations: 0
+
+Recovery Strategies
+-------------------
+OverlapRecoveryStrategy: 0
+FullChunkRecoveryStrategy: 0
+ReducedChunkRecoveryStrategy: 0
+DriftFocusedRecoveryStrategy: 0
+
+Alignment
+---------
+Alignment Checks: 4106
+Drift Events: 0
+Duplicate Samples: 0
+Dropped Samples: 0
+
+Fast Path
+---------
+Enabled: Yes
+Fast-Path Chunks: 4104
+Revocations: 2
+
+End of log
+Log Hash (SHA-256): 48a32629baf5e89627b29fd3a1e5dab5b5ea9b6ecf8ca798c153dada868c0b5e

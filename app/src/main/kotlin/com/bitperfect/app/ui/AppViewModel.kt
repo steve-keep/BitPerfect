@@ -104,7 +104,9 @@ open class AppViewModel(
     private val lookupMusicBrainz: suspend (DiscToc) -> DiscMetadata? = { MusicBrainzRepository(application).lookup(it) },
     private val artworkResolver: com.bitperfect.core.services.ArtworkResolver = com.bitperfect.core.services.ArtworkResolverImpl(application),
     private val driveOffsetRepository: DriveOffsetRepository = DriveOffsetRepository(application),
-    private val enablePreviewSampleLibrary: Boolean = com.bitperfect.app.BuildConfig.SHOW_PREVIEW_SAMPLE_LIBRARY && !isRobolectricEnvironment()
+    private val enablePreviewSampleLibrary: Boolean = com.bitperfect.app.BuildConfig.SHOW_PREVIEW_SAMPLE_LIBRARY && !isRobolectricEnvironment(),
+    private val driveProfileRepository: com.bitperfect.app.ripping.capability.DriveProfileRepository =
+        com.bitperfect.app.ripping.capability.DefaultDriveProfileRepository(application, driveOffsetRepository)
 ) : AndroidViewModel(application) {
 
     private var previewSampleData: com.bitperfect.app.library.PreviewSampleLibraryData? = null
@@ -269,6 +271,12 @@ open class AppViewModel(
     private var lastPromptedDriveKey: String? = null
 
     val isRipping: StateFlow<Boolean> = ripRepository.isRipping
+
+    open val ripStatusMessage: StateFlow<String?> = ripRepository.ripStatusMessage
+
+    open fun getCachedDriveProfileCount(): Int = driveProfileRepository.getProfileCount()
+
+    open fun clearDriveDetectionCache(): Int = driveProfileRepository.clearAllProfiles()
 
     val ripBannerState: StateFlow<RipBannerState> = combine(
         ripRepository.isRipping,

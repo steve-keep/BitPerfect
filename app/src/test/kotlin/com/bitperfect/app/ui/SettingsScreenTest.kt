@@ -245,4 +245,56 @@ class SettingsScreenTest {
         org.junit.Assert.assertEquals(-12, driveOffsetRepository.findOffset("VIRTUAL", "CD-ROM SIMULATOR")?.offset)
         composeTestRule.onNodeWithText("Read offset: -12 samples").assertIsDisplayed()
     }
+
+    @Test
+    fun verifyClearDriveDetectionCacheButtonClearsSavedProfilesAndUpdatesUi() {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        java.io.File(application.filesDir, "drive_profiles").deleteRecursively()
+
+        val profileRepo = com.bitperfect.app.ripping.capability.DefaultDriveProfileRepository(application)
+        profileRepo.saveProfile(
+            com.bitperfect.app.ripping.capability.DriveProfile(
+                vendor = "ASUS",
+                model = "SDRW-08D2S-U",
+                firmware = "A814",
+                preferredReadSize = 26,
+                maxReliableReadSize = 26,
+                supportsStreaming = true,
+                likelyCachesAudio = true,
+                stableLargeReads = true,
+                unstableSeeking = false,
+                retrySuccessRate = 0f,
+                overlapInstabilityRate = 0f
+            )
+        )
+
+        val mockViewModel = org.mockito.Mockito.mock(AppViewModel::class.java)
+        org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(
+            kotlinx.coroutines.flow.MutableStateFlow(com.bitperfect.app.usb.DriveStatus.NoDrive)
+        )
+        org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.discMetadata).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.getCachedDriveProfileCount()).thenAnswer { profileRepo.getProfileCount() }
+        org.mockito.Mockito.`when`(mockViewModel.clearDriveDetectionCache()).thenAnswer { profileRepo.clearAllProfiles() }
+
+        composeTestRule.setContent {
+            SettingsScreen(
+                settingsManager = SettingsManager(application),
+                driveOffsetRepository = DriveOffsetRepository(application),
+                viewModel = mockViewModel,
+                onCalibrateOffsetClick = {}
+            )
+        }
+
+        val clearButton = composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("clear_drive_cache_button"))
+        clearButton.performScrollTo()
+        clearButton.assertIsDisplayed()
+        composeTestRule.onNodeWithText("1 cached drive profile — tap to clear and re-probe").assertIsDisplayed()
+
+        clearButton.performClick()
+        composeTestRule.waitForIdle()
+
+        org.junit.Assert.assertEquals(0, profileRepo.getProfileCount())
+        composeTestRule.onNodeWithText("No cached drive profiles saved").assertIsDisplayed()
+    }
 }

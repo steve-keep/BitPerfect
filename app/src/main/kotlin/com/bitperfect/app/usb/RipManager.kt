@@ -48,6 +48,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 
 import java.io.ByteArrayOutputStream
@@ -168,6 +169,9 @@ class RipManager(
         }
     )
     val trackStates: StateFlow<Map<Int, TrackRipState>> = _trackStates
+
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
     var isCancelled = false
         private set
@@ -324,7 +328,10 @@ internal suspend fun ripTrack(
     fastPathOverlapSize: Int = minOf(config.overlapSize, FAST_PATH_OVERLAP_SIZE_SECTORS),
     promoteFastPathImmediately: Boolean = false,
     useC2Pointers: Boolean = false,
-    onC2ReliabilityCompromised: (() -> Unit)? = null
+    onC2ReliabilityCompromised: (() -> Unit)? = null,
+    allowFastPathPromotion: Boolean = true,
+    totalTracksCount: Int = toc.tracks.size,
+    onStatusUpdate: ((String) -> Unit)? = null
 ): TrackRipResult {
     var outputStream: java.io.OutputStream? = null
     var tempOutputStream: java.io.OutputStream? = null
@@ -375,7 +382,7 @@ internal suspend fun ripTrack(
                 AppLogger.d("RipManager", "[US-014] Atomic read sizing configured. ChunkSize=${config.chunkSize} sectors, Overlap=${config.overlapSize} sectors (fast-path: ${fastPathChunkSize}/${fastPathOverlapSize}, promoted=$promoteFastPathImmediately, c2=$useC2Pointers)")
                 var advanceSize = config.chunkSize - config.overlapSize
                 var fastPathChunkLimit = maxOf(config.chunkSize, fastPathChunkSize)
-                var currentChunkSize = if (promoteFastPathImmediately) fastPathChunkLimit else config.chunkSize
+                var currentChunkSize = if (promoteFastPathImmediately && allowFastPathPromotion) fastPathChunkLimit else config.chunkSize
 
                 val baseOverlapVerifier = com.bitperfect.app.ripping.paranoia.OverlapVerifier(
                     overlapSizeSectors = config.overlapSize
@@ -398,11 +405,12 @@ internal suspend fun ripTrack(
                         verifier = fastOverlapVerifier
                     )
                 }
-                var pendingBoundaryVerifier = if (promoteFastPathImmediately) fastOverlapVerifier else baseOverlapVerifier
+                var pendingBoundaryVerifier = if (promoteFastPathImmediately && allowFastPathPromotion) fastOverlapVerifier else baseOverlapVerifier
                 val fastPathEvaluator = com.bitperfect.app.ripping.paranoia.fastpath.FastPathEvaluator(
-                    initiallyPromoted = promoteFastPathImmediately
+                    initiallyPromoted = promoteFastPathImmediately && allowFastPathPromotion,
+                    lockDisabled = !allowFastPathPromotion
                 )
-                if (promoteFastPathImmediately) {
+                if (promoteFastPathImmediately && allowFastPathPromotion) {
                     logger.record(RipLogEvent.FastPathStateChanged(trackNumber, true, "CachedDriveProfile"))
                 }
                 var runtimeC2Enabled = useC2Pointers
@@ -475,6 +483,9 @@ internal suspend fun ripTrack(
                             isFirstSector = false // Ensure the physical read loop doesn't trim again
                         }
 
+                var lastReportedPercent = -1
+                val modePrefix = if (allowFastPathPromotion) "Ripping" else "Paranoid rip"
+                onStatusUpdate?.invoke("$modePrefix track $trackNumber of $totalTracksCount: $trackTitle")
 
                 while (sectorsRead < effectiveTotalSectors && !isCancelled()) {
                     var requestedChunkSize = currentChunkSize
@@ -659,6 +670,7 @@ internal suspend fun ripTrack(
                                 }
 
                                 trackRecoveryWindows++
+                                onStatusUpdate?.invoke("Recovering sectors on track $trackNumber (LBA ${currentChunk.startLba})…")
                                 val activeCoordinator = if (!hasErrorFlag && boundaryVerifier === fastOverlapVerifier) {
                                     fastRecoveryCoordinator
                                 } else {
@@ -693,6 +705,7 @@ internal suspend fun ripTrack(
                                     val nextSpeed = currentDriveSpeed.nextSlowerOrNull()
                                     if (nextSpeed != null) {
                                         AppLogger.w("RipManager", "Persistent chunk failure at lba=${currentChunk.startLba}, reducing drive speed to ${nextSpeed.label}")
+                                        onStatusUpdate?.invoke("Reducing drive speed to ${nextSpeed.label} on track $trackNumber…")
                                         onSpeedReduced(nextSpeed)
                                         currentDriveSpeed = nextSpeed
                                         logger.record(RipLogEvent.DriveSpeedChanged(trackNumber, currentDriveSpeed, "persistent_chunk_failure lba=${currentChunk.startLba}"))
@@ -861,6 +874,7 @@ internal suspend fun ripTrack(
                             // Chunk 0 returned a SCSI sense error or C2 error flag before any overlap boundary existed:
                             // downgrade immediately and verify through RecoveryCoordinator (OverlapVerifier + DriftDetector).
                             trackRecoveryWindows++
+                            onStatusUpdate?.invoke("Recovering sectors on track $trackNumber (LBA ${currentChunk.startLba})…")
                             val syntheticAnchor = currentChunk.copy(
                                 overlapTail = baseOverlapVerifier.extractOverlapHead(currentChunk.pcm)
                             )
@@ -1012,7 +1026,7 @@ internal suspend fun ripTrack(
                         }
 
                         val chunkSectors = currentChunk.pcm.size / 2352
-                        val useFastPath = fastPathEvaluator.state.eligible && chunkSectors > fastOverlapVerifier.overlapSizeSectors
+                        val useFastPath = allowFastPathPromotion && fastPathEvaluator.state.eligible && chunkSectors > fastOverlapVerifier.overlapSizeSectors
                         val nextBoundaryVerifier = if (useFastPath) fastOverlapVerifier else baseOverlapVerifier
                         val overlapSectors = nextBoundaryVerifier.overlapSizeBytes / 2352
                         val dynamicAdvance = maxOf(0, chunkSectors - overlapSectors)
@@ -1036,6 +1050,8 @@ internal suspend fun ripTrack(
                             }
                             sectorsRead += sectorsActuallyRead
                             onProgress(sectorsRead.toFloat() / effectiveTotalSectors, currentConfidence, currentSuspiciousRegions)
+                            lastReportedPercent = 100
+                            onStatusUpdate?.invoke("$modePrefix track $trackNumber of $totalTracksCount: $trackTitle (100%)")
                             lastProgressEmitMs = android.os.SystemClock.elapsedRealtime()
                         } else {
                             pendingBoundaryVerifier = nextBoundaryVerifier
@@ -1044,7 +1060,13 @@ internal suspend fun ripTrack(
                             sectorsRead += advanceSize
                             val nowMs = android.os.SystemClock.elapsedRealtime()
                             if (lastProgressEmitMs == 0L || (nowMs - lastProgressEmitMs) >= PROGRESS_EMIT_INTERVAL_MS) {
-                                onProgress(sectorsRead.toFloat() / effectiveTotalSectors, currentConfidence, currentSuspiciousRegions)
+                                val fraction = sectorsRead.toFloat() / effectiveTotalSectors
+                                val pct = (fraction * 100f).toInt().coerceIn(0, 99)
+                                if (pct != lastReportedPercent) {
+                                    lastReportedPercent = pct
+                                    onStatusUpdate?.invoke("$modePrefix track $trackNumber of $totalTracksCount: $trackTitle ($pct%)")
+                                }
+                                onProgress(fraction, currentConfidence, currentSuspiciousRegions)
                                 lastProgressEmitMs = nowMs
                             }
                         }
@@ -1190,6 +1212,7 @@ internal suspend fun ripTrack(
                 encoder?.stop()
                 tempOutputStream?.close() // Flush remaining buffers to temp file
 
+                onStatusUpdate?.invoke("Encoding & analysing track $trackNumber…")
                 var audioAnalysis: AudioAnalysis? = null
                 try {
                     audioAnalysis = analyser.analyse()
@@ -1425,6 +1448,7 @@ internal suspend fun ripTrack(
         var resolvedC2Supported = cachedProfile?.c2PointersSupported ?: false
         var promotedFastChunkSize: Int
         var sessionFastPathDowngraded = false
+        var sessionHardwareFastPathDowngraded = false
 
         if (cachedProfile != null) {
             fastPathPromotedFromCache = !cachedProfile.unstableSeeking
@@ -1433,6 +1457,7 @@ internal suspend fun ripTrack(
                 cachedProfile.maxReliableReadSize,
                 cachedProfile.preferredReadSize
             ).coerceAtMost(MAX_PROMOTED_READ_SECTORS)
+            _statusMessage.value = "Using cached drive profile…"
             AppLogger.i(
                 "RipManager",
                 "Cached DriveProfile matched (${cachedProfile.compositeKey}): bypassing upfront probes; " +
@@ -1458,13 +1483,16 @@ internal suspend fun ripTrack(
                 )
                 if (probeLastLba > probeFirstLba) {
                     upfrontProbesExecutedCount++
+                    _statusMessage.value = "Analysing drive cache geometry…"
                     initialCacheProbeResult = DefaultDriveCacheAnalyzer().probeCacheGeometry(
                         probeStartLba = probeFirstLba,
                         maxLbaExclusive = probeLastLba + 1
                     ) { lba, count ->
                         session.readSectors(lba, count)
                     }
+                    _statusMessage.value = "Testing drive C2 error support…"
                     resolvedC2Supported = session.probeC2Capability(probeFirstLba) ?: false
+                    _statusMessage.value = "Testing optimal read speed…"
                     initialReadSizeProfile = session.probeOptimalReadSize(
                         probeLba = probeFirstLba,
                         maxLbaExclusive = probeLastLba + 1,
@@ -1555,6 +1583,8 @@ internal suspend fun ripTrack(
             }
 
             var passIsParanoiaRetry = false
+            var pass1Checksums: Pair<Long, Long>? = null
+            var hadHardwareReadInstability = false
             while (true) {
                 albumDir?.findFile(filename)?.delete()
                 val destFile = albumDir?.createFile("audio/flac", filename)
@@ -1576,13 +1606,14 @@ internal suspend fun ripTrack(
                     break
                 }
 
-                val usePromotedFastPath = fastPathPromotedFromCache && !sessionFastPathDowngraded && !passIsParanoiaRetry
-                val passFastChunkSize = if (passIsParanoiaRetry || sessionFastPathDowngraded) {
+                val allowFastPathForPass = !passIsParanoiaRetry && !sessionFastPathDowngraded
+                val usePromotedFastPath = fastPathPromotedFromCache && allowFastPathForPass
+                val passFastChunkSize = if (!allowFastPathForPass) {
                     config.chunkSize
                 } else {
                     promotedFastChunkSize
                 }
-                val passFastOverlapSize = if (passIsParanoiaRetry || sessionFastPathDowngraded) {
+                val passFastOverlapSize = if (!allowFastPathForPass) {
                     config.overlapSize
                 } else {
                     minOf(config.overlapSize, FAST_PATH_OVERLAP_SIZE_SECTORS)
@@ -1628,7 +1659,10 @@ internal suspend fun ripTrack(
                     fastPathOverlapSize = passFastOverlapSize,
                     promoteFastPathImmediately = usePromotedFastPath,
                     useC2Pointers = resolvedC2Supported,
-                    onC2ReliabilityCompromised = { resolvedC2Supported = false }
+                    onC2ReliabilityCompromised = { resolvedC2Supported = false },
+                    allowFastPathPromotion = allowFastPathForPass,
+                    totalTracksCount = toc.tracks.size,
+                    onStatusUpdate = { msg -> _statusMessage.value = msg }
                 )
 
                 when (ripResult) {
@@ -1661,7 +1695,12 @@ internal suspend fun ripTrack(
                         lastRippedTrackNumber = trackNumber
                         val sectorsRead = ripResult.sectorsRead
                         val missingStartSectors = ripResult.missingStartSectors
-                        allStreamingReads.addAll(ripResult.streamingReads)
+                        if (ripResult.stats.overlapFailures > 0 ||
+                            ripResult.stats.recoveryWindows > 0 ||
+                            ripResult.stats.driftEvents > 0
+                        ) {
+                            hadHardwareReadInstability = true
+                        }
 
                         updateTrackState(
                             trackNumber = trackNumber,
@@ -1678,6 +1717,7 @@ internal suspend fun ripTrack(
                             suspiciousRegions = ripResult.suspiciousRegions
                         )
 
+                        _statusMessage.value = "Verifying track $trackNumber with AccurateRip…"
                         updateTrackState(trackNumber, RipStatus.VERIFYING, 1f, extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0)
 
                         val preVerifyCandidates = activePressingCandidates.toSet()
@@ -1690,23 +1730,36 @@ internal suspend fun ripTrack(
                         )
 
                         if (verification.finalStatus == RipStatus.WARNING) {
-                            sessionFastPathDowngraded = true
-                            logger.record(RipLogEvent.FastPathStateChanged(trackNumber, false, "AccurateRipMismatch"))
-                            if ((ripResult.stats.fastPathChunks > 0 || usePromotedFastPath) &&
-                                !passIsParanoiaRetry &&
-                                tracksRetriedWithParanoia.add(trackNumber) &&
-                                !isCancelled
-                            ) {
-                                AppLogger.w(
-                                    "RipManager",
-                                    "AccurateRip checksum mismatch on track $trackNumber after fast-path extraction; downgrading to RecoveryCoordinator/OverlapVerifier and re-ripping"
-                                )
-                                activePressingCandidates.clear()
-                                activePressingCandidates.addAll(preVerifyCandidates)
-                                passIsParanoiaRetry = true
-                                continue
+                            val usedFastPathOnPass = ripResult.stats.fastPathChunks > 0 || usePromotedFastPath
+                            if (!passIsParanoiaRetry && usedFastPathOnPass) {
+                                logger.record(RipLogEvent.FastPathStateChanged(trackNumber, false, "AccurateRipMismatch"))
+                                if (tracksRetriedWithParanoia.add(trackNumber) && !isCancelled) {
+                                    AppLogger.w(
+                                        "RipManager",
+                                        "AccurateRip checksum mismatch on track $trackNumber after fast-path extraction; downgrading to RecoveryCoordinator/OverlapVerifier and re-ripping"
+                                    )
+                                    pass1Checksums = Pair(ripResult.checksumV1, ripResult.checksumV2)
+                                    activePressingCandidates.clear()
+                                    activePressingCandidates.addAll(preVerifyCandidates)
+                                    _statusMessage.value = "Re-ripping track $trackNumber in paranoid mode…"
+                                    passIsParanoiaRetry = true
+                                    continue
+                                }
                             }
                         }
+
+                        if (passIsParanoiaRetry) {
+                            val checksumsDiffer = pass1Checksums != null &&
+                                pass1Checksums != Pair(ripResult.checksumV1, ripResult.checksumV2)
+                            if (checksumsDiffer || hadHardwareReadInstability) {
+                                sessionFastPathDowngraded = true
+                                sessionHardwareFastPathDowngraded = true
+                            }
+                        } else if (hadHardwareReadInstability) {
+                            sessionHardwareFastPathDowngraded = true
+                        }
+
+                        allStreamingReads.addAll(ripResult.streamingReads)
 
                         MediaScannerHelper.scanSafUri(context, destFile.uri)
 
@@ -1775,6 +1828,7 @@ internal suspend fun ripTrack(
         }
 
         if (!isCancelled) {
+            _statusMessage.value = "Saving rip log & drive profile…"
             val profiler = DefaultAtomicReadProfiler()
             val runtimeMetrics = metricsCollector.build()
             val profile = if (runtimeMetrics.isNotEmpty()) {
@@ -1829,7 +1883,7 @@ internal suspend fun ripTrack(
                 c2PointersSupported = resolvedC2Supported,
                 readOffsetSamples = driveOffset
             )
-            val finalProfile = if (sessionFastPathDowngraded) {
+            val finalProfile = if (sessionHardwareFastPathDowngraded) {
                 builtProfile.copy(
                     preferredReadSize = config.chunkSize,
                     unstableSeeking = true,
@@ -1869,6 +1923,7 @@ internal suspend fun ripTrack(
                 logger.finalize(context, dir)
             }
         }
+        _statusMessage.value = null
         // Eject drive upon successful completion if not cancelled
         if (!isCancelled) {
             val allSuccessful = _trackStates.value.values.all {

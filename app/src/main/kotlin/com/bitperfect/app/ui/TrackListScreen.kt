@@ -62,6 +62,7 @@ fun TrackListScreen(
     val currentMediaId by viewModel.currentMediaId.collectAsState()
     val isPlaying by viewModel.isPlaying.collectAsState()
     val ripStates by viewModel.ripStates.collectAsState()
+    val ripStatusMessage by viewModel.ripStatusMessage.collectAsState()
     val tagsViewState by viewModel.tagsViewState.collectAsState()
 
     val isRipping = remember(ripStates) {
@@ -201,6 +202,25 @@ fun TrackListScreen(
                         isPlaying && state.tracks.any { it.id.toString() == currentMediaId }
                     }
 
+                    val headerRipStatusText = remember(isRipping, ripStatusMessage, ripStates, state.tracks) {
+                        if (!isRipping) null
+                        else if (!ripStatusMessage.isNullOrBlank()) ripStatusMessage
+                        else {
+                            val activeTrack = ripStates.values.firstOrNull { it.status == RipStatus.RIPPING }
+                                ?: ripStates.values.firstOrNull { it.status == RipStatus.VERIFYING }
+                            when (activeTrack?.status) {
+                                RipStatus.VERIFYING -> "Verifying track ${activeTrack.trackNumber} with AccurateRip…"
+                                RipStatus.RIPPING -> {
+                                    val title = state.tracks.firstOrNull { it.trackNumber == activeTrack.trackNumber }?.title
+                                        ?: "Track ${activeTrack.trackNumber}"
+                                    val pct = (activeTrack.progress * 100f).toInt().coerceIn(0, 100)
+                                    "Ripping track ${activeTrack.trackNumber} of ${state.tracks.size}: $title ($pct%)"
+                                }
+                                else -> "Preparing drive for ripping…"
+                            }
+                        }
+                    }
+
                     Box(modifier = Modifier.graphicsLayer { this.alpha = albumHeaderAlpha }) {
                         AlbumHeader(
                             title = state.title,
@@ -210,6 +230,7 @@ fun TrackListScreen(
                             isCdMode = state.isCdMode,
                             isRipping = isRipping && state.isCdMode,
                             overallProgress = overallProgress,
+                            ripStatusText = headerRipStatusText,
                             isFullyVerified = isFullyVerified,
                             isMissingTracks = isMissingTracks,
                             isAlbumPlaying = isAlbumPlaying,
