@@ -8,7 +8,8 @@ import java.nio.ByteOrder
 data class AccurateRipTrackMetadata(
     val crcV1: Long,
     val crcV2: Long?,
-    val confidence: Int
+    val confidence: Int,
+    val offsetCrc: Long? = null
 )
 
 data class AccurateRipDiscPressing(
@@ -65,13 +66,16 @@ class AccurateRipVerifier {
                 val firstCrc = buffer.getInt().toLong() and 0xFFFFFFFFL
                 val secondCrc = if (isV2) buffer.getInt().toLong() and 0xFFFFFFFFL else null
 
-                // If it's a V2 response, the V2 hash comes first.
-                // If it's a V1 response, there is only one hash (V1).
-                val crcV1 = if (isV2) secondCrc!! else firstCrc
+                // In 9-byte dBAR track records, firstCrc is the pressing's primary track CRC
+                // (which may be either AccurateRip v1 or v2 depending on the submission),
+                // and secondCrc is the frame-450 offset-finding CRC (or 0x00000000 if absent).
+                // In 5-byte legacy V1 responses, firstCrc is strictly crcV1.
+                val crcV1 = firstCrc
                 val crcV2 = if (isV2) firstCrc else null
+                val offsetCrc = secondCrc
 
                 val trackNumber = i + 1
-                tracksInfo[trackNumber] = AccurateRipTrackMetadata(crcV1, crcV2, confidence)
+                tracksInfo[trackNumber] = AccurateRipTrackMetadata(crcV1, crcV2, confidence, offsetCrc)
             }
 
             pressings.add(AccurateRipDiscPressing(discId1, discId2, tracksInfo))

@@ -32,13 +32,13 @@ class AccurateRipVerifierTest {
 
         // Track 1 (9 bytes)
         buffer.put(5.toByte())            // confidence
-        buffer.putInt(0xBBBBBBBB.toInt()) // crcV2 (stored first in V2)
-        buffer.putInt(0xAAAAAAAA.toInt()) // crcV1 (stored second in V2)
+        buffer.putInt(0xBBBBBBBB.toInt()) // primary track CRC (V1 or V2)
+        buffer.putInt(0xAAAAAAAA.toInt()) // frame-450 offsetFindCrc
 
         // Track 2 (9 bytes)
         buffer.put(10.toByte())           // confidence
-        buffer.putInt(0xDDDDDDDD.toInt()) // crcV2 (stored first in V2)
-        buffer.putInt(0xCCCCCCCC.toInt()) // crcV1 (stored second in V2)
+        buffer.putInt(0xDDDDDDDD.toInt()) // primary track CRC (V1 or V2)
+        buffer.putInt(0xCCCCCCCC.toInt()) // frame-450 offsetFindCrc
 
         val result = verifier.parseAccurateRipResponse(buffer.array())
 
@@ -46,12 +46,14 @@ class AccurateRipVerifierTest {
         val pressing = result[0]
         assertEquals(2, pressing.tracks.size)
 
-        assertEquals(0xAAAAAAAAL, pressing.tracks[1]?.crcV1)
+        assertEquals(0xBBBBBBBBL, pressing.tracks[1]?.crcV1)
         assertEquals(0xBBBBBBBBL, pressing.tracks[1]?.crcV2)
+        assertEquals(0xAAAAAAAAL, pressing.tracks[1]?.offsetCrc)
         assertEquals(5, pressing.tracks[1]?.confidence)
 
-        assertEquals(0xCCCCCCCCL, pressing.tracks[2]?.crcV1)
+        assertEquals(0xDDDDDDDDL, pressing.tracks[2]?.crcV1)
         assertEquals(0xDDDDDDDDL, pressing.tracks[2]?.crcV2)
+        assertEquals(0xCCCCCCCCL, pressing.tracks[2]?.offsetCrc)
         assertEquals(10, pressing.tracks[2]?.confidence)
     }
 
@@ -128,8 +130,8 @@ class AccurateRipVerifierTest {
 
         // Entry 1, track 1 (9 bytes)
         buffer.put(3.toByte())            // confidence
-        buffer.putInt(0x22222222)         // crcV2 (stored first in V2)
-        buffer.putInt(0x11111111)         // crcV1 (stored second in V2)
+        buffer.putInt(0x22222222)         // primary track CRC
+        buffer.putInt(0x11111111)         // frame-450 offsetFindCrc
 
         // Entry 2 header (13 bytes)
         buffer.put(1.toByte())            // trackCount = 1
@@ -139,8 +141,8 @@ class AccurateRipVerifierTest {
 
         // Entry 2, track 1 (9 bytes)
         buffer.put(7.toByte())            // confidence
-        buffer.putInt(0x44444444)         // crcV2 (stored first in V2)
-        buffer.putInt(0x33333333)         // crcV1 (stored second in V2)
+        buffer.putInt(0x44444444)         // primary track CRC
+        buffer.putInt(0x33333333)         // frame-450 offsetFindCrc
 
         val result = verifier.parseAccurateRipResponse(buffer.array())
 
@@ -148,13 +150,49 @@ class AccurateRipVerifierTest {
 
         assertEquals(0x11111111L, result[0].discId1)
         assertEquals(1, result[0].tracks.size)
-        assertEquals(0x11111111L, result[0].tracks[1]?.crcV1)
+        assertEquals(0x22222222L, result[0].tracks[1]?.crcV1)
+        assertEquals(0x22222222L, result[0].tracks[1]?.crcV2)
+        assertEquals(0x11111111L, result[0].tracks[1]?.offsetCrc)
         assertEquals(3, result[0].tracks[1]?.confidence)
 
         assertEquals(0x33333333L, result[1].discId1)
         assertEquals(1, result[1].tracks.size)
-        assertEquals(0x33333333L, result[1].tracks[1]?.crcV1)
+        assertEquals(0x44444444L, result[1].tracks[1]?.crcV1)
+        assertEquals(0x44444444L, result[1].tracks[1]?.crcV2)
+        assertEquals(0x33333333L, result[1].tracks[1]?.offsetCrc)
         assertEquals(7, result[1].tracks[1]?.confidence)
+    }
+
+    @Test
+    fun `parseAccurateRipResponse - mixed V1 and V2 pressings preserve track CRCs and separate offsetFindCrc`() {
+        // Reproduces dBAR files with V1 pressing (0x2C99FA81, offsetCrc=0x00325A12)
+        // and V2 pressing (0xE3AF7FBA, offsetCrc=0x57615B7F)
+        val buffer = ByteBuffer.allocate((13 + 1 * 9) * 2).order(ByteOrder.LITTLE_ENDIAN)
+
+        // Pressing 1 (V1 submission)
+        buffer.put(1.toByte())
+        buffer.putInt(0x00185052)
+        buffer.putInt(0x00F62B32)
+        buffer.putInt(0xAA0D120D.toInt())
+        buffer.put(12.toByte())
+        buffer.putInt(0x2C99FA81)
+        buffer.putInt(0x00325A12)
+
+        // Pressing 2 (V2 submission)
+        buffer.put(1.toByte())
+        buffer.putInt(0x00185052)
+        buffer.putInt(0x00F62B32)
+        buffer.putInt(0xAA0D120D.toInt())
+        buffer.put(8.toByte())
+        buffer.putInt(0xE3AF7FBA.toInt())
+        buffer.putInt(0x57615B7F)
+
+        val result = verifier.parseAccurateRipResponse(buffer.array())
+        assertEquals(2, result.size)
+        assertEquals(0x2C99FA81L, result[0].tracks[1]?.crcV1)
+        assertEquals(0x00325A12L, result[0].tracks[1]?.offsetCrc)
+        assertEquals(0xE3AF7FBAL, result[1].tracks[1]?.crcV2)
+        assertEquals(0x57615B7FL, result[1].tracks[1]?.offsetCrc)
     }
 
     @Test

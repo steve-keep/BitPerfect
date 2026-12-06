@@ -190,6 +190,16 @@ class RipManager(
         }
     }
 
+private fun trackMatchesAccurateRip(
+    dbTrack: com.bitperfect.core.services.AccurateRipTrackMetadata,
+    checksumV1: Long,
+    checksumV2: Long
+): Boolean {
+    val v2Match = dbTrack.crcV2 != null && dbTrack.crcV2 != 0L && dbTrack.crcV2 == checksumV2
+    val v1Match = dbTrack.crcV1 != 0L && dbTrack.crcV1 == checksumV1
+    return v2Match || v1Match
+}
+
 internal fun verifyTrack(
     trackNumber: Int,
     checksumV1: Long,
@@ -197,19 +207,25 @@ internal fun verifyTrack(
     activePressingCandidates: MutableSet<com.bitperfect.core.services.AccurateRipDiscPressing>,
     expectedChecksums: List<com.bitperfect.core.services.AccurateRipDiscPressing>
 ): TrackVerificationResult {
-    // Verify checksum — prefer V2 match, fall back to V1.
-    // A pressing must match on whichever version its database entry carries.
+    // Re-seed from all pressings if a prior track emptied the candidate pool so one bad track
+    // does not falsely mark all subsequent tracks on the disc as failed.
+    if (activePressingCandidates.isEmpty() && expectedChecksums.isNotEmpty()) {
+        activePressingCandidates.addAll(expectedChecksums)
+    }
+
+    // Verify checksum against either V2 or V1 (in 9-byte dBAR files, each pressing stores
+    // its primary track CRC which may be either V1 or V2 depending on the submission).
     activePressingCandidates.retainAll { pressing ->
         val dbTrack = pressing.tracks[trackNumber] ?: return@retainAll false
-        if (dbTrack.crcV2 != null) {
-            dbTrack.crcV2 == checksumV2
-        } else {
-            dbTrack.crcV1 == checksumV1
-        }
+        trackMatchesAccurateRip(dbTrack, checksumV1, checksumV2)
     }
 
     val matchedVersion = if (activePressingCandidates.isNotEmpty()) {
-        if (activePressingCandidates.any { it.tracks[trackNumber]?.crcV2 == checksumV2 }) 2 else 1
+        val hasV2Match = activePressingCandidates.any {
+            val dbTrack = it.tracks[trackNumber]
+            dbTrack?.crcV2 != null && dbTrack.crcV2 != 0L && dbTrack.crcV2 == checksumV2
+        }
+        if (hasV2Match) 2 else 1
     } else {
         null
     }
@@ -222,8 +238,8 @@ internal fun verifyTrack(
 
     // Always derive expected hash lists from the full original database — never
     // from the filtered candidates — so the log always shows what AR actually holds.
-    val allExpectedV1 = expectedChecksums.mapNotNull { it.tracks[trackNumber]?.crcV1 }.distinct()
-    val allExpectedV2 = expectedChecksums.mapNotNull { it.tracks[trackNumber]?.crcV2 }.distinct()
+    val allExpectedV1 = expectedChecksums.mapNotNull { it.tracks[trackNumber]?.crcV1 }.filter { it != 0L }.distinct()
+    val allExpectedV2 = expectedChecksums.mapNotNull { it.tracks[trackNumber]?.crcV2 }.filter { it != 0L }.distinct()
     val hasExpected = allExpectedV1.isNotEmpty() || allExpectedV2.isNotEmpty()
 
     val finalStatus = if (activePressingCandidates.isNotEmpty()) {
@@ -1187,26 +1203,30 @@ internal suspend fun ripTrack(
                     val cV1 = currentPair.first
                     val cV2 = currentPair.second
 
-                    val currentActiveCandidates = activePressingCandidates.toMutableSet()
+                    val currentActiveCandidates = activePressingCandidates.toMutableSet().apply {
+                        if (isEmpty() && expectedChecksums.isNotEmpty()) {
+                            addAll(expectedChecksums)
+                        }
+                    }
                     currentActiveCandidates.retainAll { pressing ->
                         val dbTrack = pressing.tracks[trackNumber] ?: return@retainAll false
-                        if (dbTrack.crcV2 != null) {
-                            dbTrack.crcV2 == cV2
-                        } else {
-                            dbTrack.crcV1 == cV1
-                        }
+                        trackMatchesAccurateRip(dbTrack, cV1, cV2)
                     }
 
                     val currentMatchedVersion = if (currentActiveCandidates.isNotEmpty()) {
-                        if (currentActiveCandidates.any { it.tracks[trackNumber]?.crcV2 == cV2 }) 2 else 1
+                        val hasV2 = currentActiveCandidates.any {
+                            val dbTrack = it.tracks[trackNumber]
+                            dbTrack?.crcV2 != null && dbTrack.crcV2 != 0L && dbTrack.crcV2 == cV2
+                        }
+                        if (hasV2) 2 else 1
                     } else null
 
                     val currentMatchedConfidence = if (currentActiveCandidates.isNotEmpty()) {
                         currentActiveCandidates.mapNotNull { it.tracks[trackNumber]?.confidence }.maxOrNull()
                     } else null
 
-                    val currentExpectedV1 = expectedChecksums.mapNotNull { it.tracks[trackNumber]?.crcV1 }.distinct()
-                    val currentExpectedV2 = expectedChecksums.mapNotNull { it.tracks[trackNumber]?.crcV2 }.distinct()
+                    val currentExpectedV1 = expectedChecksums.mapNotNull { it.tracks[trackNumber]?.crcV1 }.filter { it != 0L }.distinct()
+                    val currentExpectedV2 = expectedChecksums.mapNotNull { it.tracks[trackNumber]?.crcV2 }.filter { it != 0L }.distinct()
                     val currentHasExpected = currentExpectedV1.isNotEmpty() || currentExpectedV2.isNotEmpty()
 
                     val currentStatus = if (currentActiveCandidates.isNotEmpty()) {

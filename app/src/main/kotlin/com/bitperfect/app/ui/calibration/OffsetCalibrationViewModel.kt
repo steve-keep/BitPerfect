@@ -338,8 +338,8 @@ class OffsetCalibrationViewModel(
                                 val v2 = meta.crcV2 ?: 0L
                                 val v2Hex = v2.toString(16).uppercase().padStart(8, '0')
                                 when {
-                                    meta.crcV1 != 0L && v2 != 0L -> "0x$v1Hex [V2:0x$v2Hex] (conf ${meta.confidence})"
-                                    v2 != 0L -> "0x$v2Hex [V2] (conf ${meta.confidence})"
+                                    meta.crcV1 != 0L && v2 != 0L && meta.crcV1 != v2 -> "0x$v1Hex [V2:0x$v2Hex] (conf ${meta.confidence})"
+                                    v2 != 0L && meta.crcV1 == 0L -> "0x$v2Hex [V2] (conf ${meta.confidence})"
                                     else -> "0x$v1Hex (conf ${meta.confidence})"
                                 }
                             })

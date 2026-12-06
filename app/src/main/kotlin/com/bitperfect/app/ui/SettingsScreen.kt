@@ -873,6 +873,9 @@ private fun sendDebugInfo(context: android.content.Context, driveInfo: DriveInfo
                         "—"
                     } else if (state.expectedChecksumsV1.isEmpty() && state.expectedChecksumsV2.isEmpty()) {
                         "none"
+                    } else if (state.expectedChecksumsV1 == state.expectedChecksumsV2 && state.expectedChecksumsV2.isNotEmpty()) {
+                        val db = state.expectedChecksumsV2.joinToString(",") { String.format("0x%08X", it) }
+                        "DB:$db"
                     } else {
                         val v1 = state.expectedChecksumsV1.joinToString(",") { String.format("0x%08X", it) }
                         val v2 = state.expectedChecksumsV2.joinToString(",") { String.format("0x%08X", it) }

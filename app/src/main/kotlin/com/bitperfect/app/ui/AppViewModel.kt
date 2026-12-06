@@ -1328,14 +1328,30 @@ open class AppViewModel(
                     ?.let { "0x${it.toString(16).uppercase().padStart(8, '0')}" }
                     ?: "unknown"
 
-                if (state.matchedVersion == 2) {
-                    appendLine("Matched AccurateRip v2:")
-                    appendLine("Computed checksum:  $computedHexV2")
-                    appendLine("Expected checksums: $expectedHexV2")
-                } else {
-                    appendLine("Matched AccurateRip v1 (or no match):")
-                    appendLine("Computed checksum:  $computedHexV1")
-                    appendLine("Expected checksums: $expectedHexV1")
+                when (state.matchedVersion) {
+                    2 -> {
+                        appendLine("Matched AccurateRip v2:")
+                        appendLine("Computed (v2):      $computedHexV2")
+                        appendLine("Computed (v1):      $computedHexV1")
+                        appendLine("Expected checksums: $expectedHexV2")
+                    }
+                    1 -> {
+                        appendLine("Matched AccurateRip v1:")
+                        appendLine("Computed (v2):      $computedHexV2")
+                        appendLine("Computed (v1):      $computedHexV1")
+                        appendLine("Expected checksums: $expectedHexV1")
+                    }
+                    else -> {
+                        appendLine("AccurateRip checksums (no match):")
+                        appendLine("Computed (v2):      $computedHexV2")
+                        appendLine("Computed (v1):      $computedHexV1")
+                        if (expectedHexV2.isNotEmpty() && expectedHexV2 == expectedHexV1) {
+                            appendLine("Expected (DB):      $expectedHexV2")
+                        } else {
+                            if (expectedHexV2.isNotEmpty()) appendLine("Expected (v2):      $expectedHexV2")
+                            if (expectedHexV1.isNotEmpty()) appendLine("Expected (v1):      $expectedHexV1")
+                        }
+                    }
                 }
                 appendLine()
                 appendLine("AccurateRip URL:")

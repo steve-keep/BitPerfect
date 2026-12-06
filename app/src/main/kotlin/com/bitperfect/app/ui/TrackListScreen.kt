@@ -616,29 +616,41 @@ fun TrackListScreen(
                                     val expectedV2 = detailRipState.expectedChecksumsV2.joinToString(", ") { String.format("0x%08X", it and 0xFFFFFFFFL) }
                                     val expectedV1 = detailRipState.expectedChecksumsV1.joinToString(", ") { String.format("0x%08X", it and 0xFFFFFFFFL) }
 
+                                    val unifiedExpected = expectedV2.isNotEmpty() && expectedV2 == expectedV1
+                                    val v2Matched = detailRipState.computedChecksumV2 != null &&
+                                        detailRipState.computedChecksumV2 in detailRipState.expectedChecksumsV2
+                                    val v1Matched = detailRipState.computedChecksumV1 != null &&
+                                        detailRipState.computedChecksumV1 in detailRipState.expectedChecksumsV1
+
                                     when (detailRipState.status) {
                                         RipStatus.SUCCESS -> {
-                                            val v2MatchedStr = if (detailRipState.matchedVersion == 2) "  ✓ matched" else ""
-                                            val v1MatchedStr = if (detailRipState.matchedVersion == 1) "  ✓ matched" else ""
+                                            val v2MatchedStr = if (detailRipState.matchedVersion == 2 || v2Matched) "  ✓ matched" else ""
+                                            val v1MatchedStr = if (detailRipState.matchedVersion == 1 || v1Matched) "  ✓ matched" else ""
 
                                             Text("Computed (v2)   $computedV2$v2MatchedStr", style = MaterialTheme.typography.bodyMedium)
-                                            if (expectedV2.isNotEmpty()) {
+                                            if (!unifiedExpected && expectedV2.isNotEmpty()) {
                                                 Text("Expected (v2)   $expectedV2", style = MaterialTheme.typography.bodyMedium)
                                             }
                                             Text("Computed (v1)   $computedV1$v1MatchedStr", style = MaterialTheme.typography.bodyMedium)
-                                            if (expectedV1.isNotEmpty()) {
+                                            if (unifiedExpected) {
+                                                Text("Expected (DB)   $expectedV2", style = MaterialTheme.typography.bodyMedium)
+                                            } else if (expectedV1.isNotEmpty()) {
                                                 Text("Expected (v1)   $expectedV1", style = MaterialTheme.typography.bodyMedium)
                                             }
                                         }
                                         RipStatus.WARNING -> {
                                             Text("Computed (v2)   $computedV2", style = MaterialTheme.typography.bodyMedium)
-                                            if (expectedV2.isNotEmpty()) {
-                                                Text("Expected (v2)   $expectedV2", style = MaterialTheme.typography.bodyMedium)
-                                            } else {
-                                                Text("Expected (v2)   none", style = MaterialTheme.typography.bodyMedium)
+                                            if (!unifiedExpected) {
+                                                if (expectedV2.isNotEmpty()) {
+                                                    Text("Expected (v2)   $expectedV2", style = MaterialTheme.typography.bodyMedium)
+                                                } else {
+                                                    Text("Expected (v2)   none", style = MaterialTheme.typography.bodyMedium)
+                                                }
                                             }
                                             Text("Computed (v1)   $computedV1", style = MaterialTheme.typography.bodyMedium)
-                                            if (expectedV1.isNotEmpty()) {
+                                            if (unifiedExpected) {
+                                                Text("Expected (DB)   $expectedV2", style = MaterialTheme.typography.bodyMedium)
+                                            } else if (expectedV1.isNotEmpty()) {
                                                 Text("Expected (v1)   $expectedV1", style = MaterialTheme.typography.bodyMedium)
                                             } else {
                                                 Text("Expected (v1)   none", style = MaterialTheme.typography.bodyMedium)

@@ -843,4 +843,37 @@ class AppViewModelTest {
         job.cancel()
         job.join()
     }
+
+    @Test
+    fun testShareRipInfo_includesBothV2AndV1ChecksumsOnFailure() = runTest(testScheduler) {
+        val accurateRipUrl = "http://www.accuraterip.com/accuraterip/2/5/0/dBAR-013-00185052-00f62b32-aa0d120d.bin"
+        viewModel._ripStates.value = mapOf(
+            2 to TrackRipState(
+                trackNumber = 2,
+                status = RipStatus.WARNING,
+                accurateRipUrl = accurateRipUrl,
+                computedChecksumV1 = 0xAB8464C7L,
+                computedChecksumV2 = 0xE3AF7FBAL,
+                expectedChecksumsV1 = listOf(0x2C99FA81L, 0xE3AF7FBAL),
+                expectedChecksumsV2 = listOf(0x2C99FA81L, 0xE3AF7FBAL)
+            )
+        )
+
+        val emissions = mutableListOf<android.content.Intent>()
+        val job = launch(UnconfinedTestDispatcher(testScheduler)) {
+            viewModel.shareIntent.collect { emissions.add(it) }
+        }
+
+        viewModel.shareRipInfo(2)
+        advanceUntilIdle()
+
+        assertEquals(1, emissions.size)
+        val text = emissions[0].getStringExtra(android.content.Intent.EXTRA_TEXT) ?: ""
+        assertTrue(text.contains("Computed (v2):      0xE3AF7FBA"))
+        assertTrue(text.contains("Computed (v1):      0xAB8464C7"))
+        assertTrue(text.contains("Expected (DB):      0x2C99FA81, 0xE3AF7FBA"))
+
+        job.cancel()
+        job.join()
+    }
 }
