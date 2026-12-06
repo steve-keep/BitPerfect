@@ -12,7 +12,9 @@ data class CacheProbeResult(
     val identicalRereadCount: Int,
     val averageInitialReadLatencyMs: Double,
     val averageRereadLatencyMs: Double,
-    val rereadTimingVarianceMs: Double
+    val rereadTimingVarianceMs: Double,
+    val readAheadCacheSectors: Int = 0,
+    val cacheFlushThresholdSectors: Int = 0
 )
 
 data class ReadAttempt(

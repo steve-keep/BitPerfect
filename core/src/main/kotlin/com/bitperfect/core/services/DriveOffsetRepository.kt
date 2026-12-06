@@ -105,28 +105,46 @@ class DriveOffsetRepository private constructor(
     }
 
     fun saveCalibratedOffset(vendor: String, product: String, offset: Int) {
+        saveCalibratedOffset(vendor, product, revision = null, offset = offset)
+    }
+
+    fun saveCalibratedOffset(vendor: String, product: String, revision: String?, offset: Int) {
         val prefs = context.getSharedPreferences("calibrated_offsets_prefs", Context.MODE_PRIVATE)
         val normalizedVendor = vendor.trim().lowercase()
         val normalizedProduct = product.trim().lowercase()
-        val key = "${normalizedVendor}_${normalizedProduct}"
+        val legacyKey = "${normalizedVendor}_${normalizedProduct}"
+        val compositeKey = buildCompositeKey(vendor, product, revision)
 
-        prefs.edit().putInt(key, offset).apply()
+        val editor = prefs.edit().putInt(legacyKey, offset)
+        if (!revision.isNullOrBlank()) {
+            editor.putInt(compositeKey, offset)
+        }
+        editor.apply()
 
         // Notify observers even when _offsets is null (offline) or structurally unchanged
         _offsetRevision.value = _offsetRevision.value + 1
         _offsets.value = _offsets.value?.toList()
-        AppLogger.d(TAG, "Saved calibrated offset $offset for drive $key")
+        AppLogger.d(TAG, "Saved calibrated offset $offset for drive $compositeKey (legacy=$legacyKey)")
     }
 
-    fun findOffset(vendor: String, product: String): DriveOffset? {
+    fun findOffset(vendor: String, product: String): DriveOffset? =
+        findOffset(vendor, product, revision = null)
+
+    fun findOffset(vendor: String, product: String, revision: String?): DriveOffset? {
         val normalizedVendor = vendor.trim().lowercase()
         val normalizedProduct = product.trim().lowercase()
-        val key = "${normalizedVendor}_${normalizedProduct}"
+        val legacyKey = "${normalizedVendor}_${normalizedProduct}"
+        val compositeKey = buildCompositeKey(vendor, product, revision)
 
-        // Check SharedPreferences first
+        // Check SharedPreferences first: composite key (if revision present), then legacy key
         val prefs = context.getSharedPreferences("calibrated_offsets_prefs", Context.MODE_PRIVATE)
-        if (prefs.contains(key)) {
-            val savedOffset = prefs.getInt(key, 0)
+        val matchedPrefKey = when {
+            !revision.isNullOrBlank() && prefs.contains(compositeKey) -> compositeKey
+            prefs.contains(legacyKey) -> legacyKey
+            else -> null
+        }
+        if (matchedPrefKey != null) {
+            val savedOffset = prefs.getInt(matchedPrefKey, 0)
             return DriveOffset(
                 drive = "$vendor $product",
                 vendor = vendor,
@@ -143,5 +161,10 @@ class DriveOffsetRepository private constructor(
             it.vendor.trim().lowercase() == normalizedVendor &&
             it.product.trim().lowercase() == normalizedProduct
         }
+    }
+
+    companion object {
+        fun buildCompositeKey(vendor: String, product: String, revision: String?): String =
+            "${vendor.trim().lowercase()}:${product.trim().lowercase()}:${revision?.trim()?.lowercase() ?: ""}"
     }
 }

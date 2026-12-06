@@ -29,19 +29,21 @@ class DefaultAtomicReadProfiler : AtomicReadProfiler {
             }
         }
 
-        val stableMetrics = metrics.filter { !unstableSizes.contains(it.readSize) }
-            .sortedByDescending { it.readSize }
+        val stableMetrics = metrics.filter {
+            it.attempts > 0 && it.successfulReads > 0 && !unstableSizes.contains(it.readSize)
+        }.sortedByDescending { it.readSize }
 
         if (stableMetrics.isNotEmpty()) {
             maxReliableSize = stableMetrics.first().readSize
 
-            // Prefer 16 if stable, else the most stable
-            preferredSize = stableMetrics.find { it.readSize == 16 }?.readSize
-                ?: stableMetrics.minByOrNull { it.overlapFailures + it.transportFailures }?.readSize
-                ?: maxReliableSize
+            // Pick cleanest and largest stable multi-sector read size
+            preferredSize = stableMetrics.minWithOrNull(
+                compareBy<ReadSizeMetrics> { it.overlapFailures + it.transportFailures + it.shortReads }
+                    .thenByDescending { it.readSize }
+            )?.readSize ?: maxReliableSize
         } else {
-             preferredSize = 16
-             maxReliableSize = 16
+            preferredSize = 16
+            maxReliableSize = 16
         }
 
         AppLogger.d(

@@ -9,7 +9,10 @@ import com.bitperfect.app.BuildConfig
 import com.bitperfect.app.ripping.logging.DefaultForensicRipLogger
 import com.bitperfect.app.ripping.logging.RipLogEvent
 import com.bitperfect.app.ripping.logging.RipMode
+import com.bitperfect.app.ripping.capability.DefaultDriveProfileRepository
 import com.bitperfect.app.ripping.capability.DefaultDriveProfiler
+import com.bitperfect.app.ripping.capability.DriveProfile
+import com.bitperfect.app.ripping.capability.DriveProfileRepository
 import com.bitperfect.core.models.DiscToc
 import com.bitperfect.core.models.DiscMetadata
 import com.bitperfect.core.models.LyricsFetchResult
@@ -23,6 +26,9 @@ import com.bitperfect.app.ripping.paranoia.OverlapVerifier
 import com.bitperfect.app.ripping.paranoia.RereadEngine
 import com.bitperfect.app.ripping.paranoia.VerifiedChunk
 import com.bitperfect.app.ripping.paranoia.RereadRecoveryResult
+import com.bitperfect.app.ripping.paranoia.cache.CacheProbeResult
+import com.bitperfect.app.ripping.paranoia.cache.CacheStatus
+import com.bitperfect.app.ripping.paranoia.cache.DefaultDriveCacheAnalyzer
 import com.bitperfect.app.ripping.paranoia.strategy.OverlapRecoveryStrategy
 import com.bitperfect.app.ripping.paranoia.strategy.FullChunkRecoveryStrategy
 import com.bitperfect.app.ripping.paranoia.RipConfidence
@@ -32,6 +38,7 @@ import com.bitperfect.app.ripping.paranoia.SampleAlignmentValidator
 import com.bitperfect.app.ripping.paranoia.AlignmentIssue
 import com.bitperfect.app.ripping.profiler.ReadSizeMetricsCollector
 import com.bitperfect.app.ripping.profiler.DefaultAtomicReadProfiler
+import com.bitperfect.app.ripping.profiler.ReadSizeProfile
 
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -120,6 +127,7 @@ data class TrackRipState(
 
 internal const val FAST_PATH_CHUNK_SIZE_SECTORS = 26
 internal const val FAST_PATH_OVERLAP_SIZE_SECTORS = 2
+internal const val MAX_PROMOTED_READ_SECTORS = 64
 private const val PROGRESS_EMIT_INTERVAL_MS = 100L
 
 class RipManager(
@@ -133,8 +141,17 @@ class RipManager(
     private val driveVendor: String,
     private val driveProduct: String,
     initialTracks: List<Int>,
-    previousStates: Map<Int, TrackRipState>? = null
+    previousStates: Map<Int, TrackRipState>? = null,
+    private val driveFirmware: String? = null,
+    private val driveProfileRepository: DriveProfileRepository? = null
 ) {
+    internal var directoryResolver: DirectoryResolver = DirectoryResolver { ctx, uri ->
+        DocumentFile.fromTreeUri(ctx, uri)
+    }
+
+    private val profileRepository: DriveProfileRepository by lazy {
+        driveProfileRepository ?: DefaultDriveProfileRepository(context)
+    }
     private val activePressingCandidates: MutableSet<AccurateRipDiscPressing> = expectedChecksums.toMutableSet()
     private val _trackStates = MutableStateFlow<Map<Int, TrackRipState>>(
         toc.tracks.associate { track ->
@@ -288,7 +305,10 @@ internal suspend fun ripTrack(
     trackStartTimeMs: Long,
     onProgress: (Float, com.bitperfect.app.ripping.paranoia.RipConfidence?, List<com.bitperfect.app.ripping.paranoia.SuspiciousRead>?) -> Unit,
     fastPathChunkSize: Int = maxOf(config.chunkSize, FAST_PATH_CHUNK_SIZE_SECTORS),
-    fastPathOverlapSize: Int = minOf(config.overlapSize, FAST_PATH_OVERLAP_SIZE_SECTORS)
+    fastPathOverlapSize: Int = minOf(config.overlapSize, FAST_PATH_OVERLAP_SIZE_SECTORS),
+    promoteFastPathImmediately: Boolean = false,
+    useC2Pointers: Boolean = false,
+    onC2ReliabilityCompromised: (() -> Unit)? = null
 ): TrackRipResult {
     var outputStream: java.io.OutputStream? = null
     var tempOutputStream: java.io.OutputStream? = null
@@ -336,10 +356,10 @@ internal suspend fun ripTrack(
 
                 val analyser = AudioAnalyser()
 
-                AppLogger.d("RipManager", "[US-014] Atomic read sizing configured. ChunkSize=${config.chunkSize} sectors, Overlap=${config.overlapSize} sectors (fast-path: ${fastPathChunkSize}/${fastPathOverlapSize})")
+                AppLogger.d("RipManager", "[US-014] Atomic read sizing configured. ChunkSize=${config.chunkSize} sectors, Overlap=${config.overlapSize} sectors (fast-path: ${fastPathChunkSize}/${fastPathOverlapSize}, promoted=$promoteFastPathImmediately, c2=$useC2Pointers)")
                 var advanceSize = config.chunkSize - config.overlapSize
-                var currentChunkSize = config.chunkSize
                 var fastPathChunkLimit = maxOf(config.chunkSize, fastPathChunkSize)
+                var currentChunkSize = if (promoteFastPathImmediately) fastPathChunkLimit else config.chunkSize
 
                 val baseOverlapVerifier = com.bitperfect.app.ripping.paranoia.OverlapVerifier(
                     overlapSizeSectors = config.overlapSize
@@ -362,8 +382,14 @@ internal suspend fun ripTrack(
                         verifier = fastOverlapVerifier
                     )
                 }
-                var pendingBoundaryVerifier = baseOverlapVerifier
-                val fastPathEvaluator = com.bitperfect.app.ripping.paranoia.fastpath.FastPathEvaluator()
+                var pendingBoundaryVerifier = if (promoteFastPathImmediately) fastOverlapVerifier else baseOverlapVerifier
+                val fastPathEvaluator = com.bitperfect.app.ripping.paranoia.fastpath.FastPathEvaluator(
+                    initiallyPromoted = promoteFastPathImmediately
+                )
+                if (promoteFastPathImmediately) {
+                    logger.record(RipLogEvent.FastPathStateChanged(trackNumber, true, "CachedDriveProfile"))
+                }
+                var runtimeC2Enabled = useC2Pointers
                 val streamingBehaviorAnalyzer = com.bitperfect.app.ripping.streaming.DefaultStreamingBehaviorAnalyzer()
 
                 var wasPreviousReadRecovery = false
@@ -442,7 +468,31 @@ internal suspend fun ripTrack(
 
                     val readStartLba = firstLba + sectorsRead
                     val readStartTime = android.os.SystemClock.elapsedRealtime()
-                    var pcmData = session.readSectors(readStartLba, sectorsToRead)
+                    var readSenseError: ScsiSenseData? = null
+                    var readC2ErrorDetected = false
+                    var pcmData: ByteArray? = null
+
+                    if (runtimeC2Enabled) {
+                        val c2Result = session.readSectorsWithC2(readStartLba, sectorsToRead)
+                        if (c2Result != null) {
+                            session.consumeLastReadResult()
+                            pcmData = c2Result.pcm
+                            readSenseError = c2Result.scsiSenseError
+                            if (c2Result.c2Erratic) {
+                                AppLogger.w("RipManager", "Erratic C2 bitfield detected at LBA $readStartLba; disabling C2 reliance for drive")
+                                runtimeC2Enabled = false
+                                onC2ReliabilityCompromised?.invoke()
+                            } else {
+                                readC2ErrorDetected = c2Result.c2ErrorDetected
+                            }
+                        } else {
+                            pcmData = session.readSectors(readStartLba, sectorsToRead)
+                            readSenseError = session.consumeLastReadResult()?.scsiSenseError
+                        }
+                    } else {
+                        pcmData = session.readSectors(readStartLba, sectorsToRead)
+                        readSenseError = session.consumeLastReadResult()?.scsiSenseError
+                    }
                     var readDuration = android.os.SystemClock.elapsedRealtime() - readStartTime
 
                     if (pcmData == null && requestedChunkSize > config.chunkSize && DeviceStateManager.driveStatus.value is DriveStatus.DiscReady) {
@@ -451,10 +501,31 @@ internal suspend fun ripTrack(
                         fastPathChunkLimit = config.chunkSize
                         requestedChunkSize = config.chunkSize
                         currentChunkSize = config.chunkSize
+                        pendingBoundaryVerifier = baseOverlapVerifier
+                        fastPathEvaluator.reportSenseError()
                         sectorsToRead = minOf(requestedChunkSize, effectiveTotalSectors - sectorsRead)
                         metricsCollector.recordAttempt(requestedChunkSize)
                         val fallbackStartTime = android.os.SystemClock.elapsedRealtime()
-                        pcmData = session.readSectors(readStartLba, sectorsToRead)
+                        if (runtimeC2Enabled) {
+                            val fallbackC2 = session.readSectorsWithC2(readStartLba, sectorsToRead)
+                            if (fallbackC2 != null) {
+                                session.consumeLastReadResult()
+                                pcmData = fallbackC2.pcm
+                                readSenseError = fallbackC2.scsiSenseError ?: readSenseError
+                                if (fallbackC2.c2Erratic) {
+                                    runtimeC2Enabled = false
+                                    onC2ReliabilityCompromised?.invoke()
+                                } else {
+                                    readC2ErrorDetected = readC2ErrorDetected || fallbackC2.c2ErrorDetected
+                                }
+                            } else {
+                                pcmData = session.readSectors(readStartLba, sectorsToRead)
+                                readSenseError = session.consumeLastReadResult()?.scsiSenseError ?: readSenseError
+                            }
+                        } else {
+                            pcmData = session.readSectors(readStartLba, sectorsToRead)
+                            readSenseError = session.consumeLastReadResult()?.scsiSenseError ?: readSenseError
+                        }
                         readDuration = android.os.SystemClock.elapsedRealtime() - fallbackStartTime
                     }
 
@@ -502,16 +573,44 @@ internal suspend fun ripTrack(
 
                         var committedPcm: ByteArray? = null
 
+                        val hasErrorFlag = readC2ErrorDetected || readSenseError != null
+                        if (hasErrorFlag) {
+                            val downgradeReason = if (readC2ErrorDetected) "C2ErrorFlag" else "ScsiSenseError"
+                            val fpWasEligible = fastPathEvaluator.state.eligible
+                            if (readC2ErrorDetected) {
+                                fastPathEvaluator.reportC2Error()
+                            } else {
+                                fastPathEvaluator.reportSenseError()
+                            }
+                            if (fpWasEligible && !fastPathEvaluator.state.eligible) {
+                                logger.record(RipLogEvent.FastPathStateChanged(trackNumber, false, downgradeReason))
+                            }
+                            currentChunkSize = config.chunkSize
+                            pendingBoundaryVerifier = baseOverlapVerifier
+                            logger.record(RipLogEvent.TransportAnomaly(
+                                trackNumber = trackNumber,
+                                anomalyType = if (readC2ErrorDetected) "C2_ERROR_FLAG" else "SCSI_SENSE_ERROR",
+                                details = if (readC2ErrorDetected) {
+                                    "C2 error flag detected at LBA $currentLba ($sectorsActuallyRead sectors)"
+                                } else {
+                                    "SCSI sense error (key=${readSenseError?.senseKey}, asc=${readSenseError?.asc}, ascq=${readSenseError?.ascq}) at LBA $currentLba"
+                                }
+                            ))
+                        }
+
                         if (pendingChunk != null) {
                             val pChunk = pendingChunk!!
                             val pChunkTail = boundaryVerifier.extractOverlapTail(pChunk.pcm)
-                            val match = boundaryVerifier.verifyOverlap(pChunkTail, currentChunk.overlapHead)
+                            val overlapMatched = boundaryVerifier.verifyOverlap(pChunkTail, currentChunk.overlapHead)
+                            val match = overlapMatched && !hasErrorFlag
                             trackOverlapVerifications++
 
                             if (match) {
                                 AppLogger.d("RipManager", "overlap_match track=$trackNumber lba=${currentChunk.startLba} overlapStartLba=${pChunk.endLba - boundaryVerifier.overlapSizeSectors} confidence=HIGH")
                                 val fpWasEligible = fastPathEvaluator.state.eligible
-                                trackFastPathChunks++
+                                if (fastPathEvaluator.state.eligible) {
+                                    trackFastPathChunks++
+                                }
                                 fastPathEvaluator.reportMatch(currentChunkConfidence)
                                 if (!fpWasEligible && fastPathEvaluator.state.eligible) {
                                     logger.record(RipLogEvent.FastPathStateChanged(trackNumber, true))
@@ -527,22 +626,28 @@ internal suspend fun ripTrack(
                                 totalOverlapTrimmedSamples += trimmedSamples
                                 expectedTotalOverlapTrimmedSamples += boundaryVerifier.overlapSizeBytes / 4
                             } else {
-                                trackOverlapFailures++
-                                metricsCollector.recordOverlapFailure(requestedChunkSize)
-                                AppLogger.w("RipManager", "overlap_mismatch track=$trackNumber lba=${currentChunk.startLba} overlapStartLba=${pChunk.endLba - boundaryVerifier.overlapSizeSectors}")
-                                logger.record(RipLogEvent.OverlapMismatchDetected(
-                                    trackNumber = trackNumber,
-                                    lbaStart = currentChunk.startLba,
-                                    lbaEnd = pChunk.endLba
-                                ))
-                                val fpWasEligible2 = fastPathEvaluator.state.eligible
-                                fastPathEvaluator.reportMismatch()
-                                if (fpWasEligible2 && !fastPathEvaluator.state.eligible) {
-                                    logger.record(RipLogEvent.FastPathStateChanged(trackNumber, false, "OverlapMismatch"))
+                                if (!overlapMatched) {
+                                    trackOverlapFailures++
+                                    metricsCollector.recordOverlapFailure(requestedChunkSize)
+                                    AppLogger.w("RipManager", "overlap_mismatch track=$trackNumber lba=${currentChunk.startLba} overlapStartLba=${pChunk.endLba - boundaryVerifier.overlapSizeSectors}")
+                                    logger.record(RipLogEvent.OverlapMismatchDetected(
+                                        trackNumber = trackNumber,
+                                        lbaStart = currentChunk.startLba,
+                                        lbaEnd = pChunk.endLba
+                                    ))
+                                    val fpWasEligible2 = fastPathEvaluator.state.eligible
+                                    fastPathEvaluator.reportMismatch()
+                                    if (fpWasEligible2 && !fastPathEvaluator.state.eligible) {
+                                        logger.record(RipLogEvent.FastPathStateChanged(trackNumber, false, "OverlapMismatch"))
+                                    }
                                 }
 
                                 trackRecoveryWindows++
-                                val activeCoordinator = if (boundaryVerifier === fastOverlapVerifier) fastRecoveryCoordinator else baseRecoveryCoordinator
+                                val activeCoordinator = if (!hasErrorFlag && boundaryVerifier === fastOverlapVerifier) {
+                                    fastRecoveryCoordinator
+                                } else {
+                                    baseRecoveryCoordinator
+                                }
                                 val pChunkForRecovery = if (pChunk.overlapTail.size == boundaryVerifier.overlapSizeBytes) {
                                     pChunk
                                 } else {
@@ -736,6 +841,62 @@ internal suspend fun ripTrack(
                                 totalOverlapTrimmedSamples += trimmedSamples
                                 expectedTotalOverlapTrimmedSamples += boundaryVerifier.overlapSizeBytes / 4
                             }
+                        } else if (hasErrorFlag) {
+                            // Chunk 0 returned a SCSI sense error or C2 error flag before any overlap boundary existed:
+                            // downgrade immediately and verify through RecoveryCoordinator (OverlapVerifier + DriftDetector).
+                            trackRecoveryWindows++
+                            val syntheticAnchor = currentChunk.copy(
+                                overlapTail = baseOverlapVerifier.extractOverlapHead(currentChunk.pcm)
+                            )
+                            val recoveryResult = baseRecoveryCoordinator.recover(
+                                previousVerifiedChunk = syntheticAnchor,
+                                failedChunk = currentChunk,
+                                readChunk = { lba, count ->
+                                    val newPcm = session.readSectors(lba, count)
+                                    if (newPcm != null) {
+                                        wasPreviousReadRecovery = true
+                                        trackChunksRead++
+                                        VerifiedChunk(
+                                            startLba = lba,
+                                            endLba = lba + (newPcm.size / 2352),
+                                            pcm = newPcm,
+                                            overlapHead = baseOverlapVerifier.extractOverlapHead(newPcm),
+                                            overlapTail = baseOverlapVerifier.extractOverlapTail(newPcm),
+                                            rereadCount = 0
+                                        )
+                                    } else null
+                                }
+                            )
+                            val meta = when (recoveryResult) {
+                                is RereadRecoveryResult.Recovered -> recoveryResult.metadataHistory.lastOrNull()
+                                is RereadRecoveryResult.Failed -> recoveryResult.metadataHistory.lastOrNull()
+                                else -> null
+                            }
+                            currentChunk = when (recoveryResult) {
+                                is RereadRecoveryResult.Recovered -> recoveryResult.chunk
+                                is RereadRecoveryResult.Failed -> recoveryResult.chunk
+                                else -> currentChunk
+                            }
+                            currentSuspiciousRegions.add(
+                                SuspiciousRead(
+                                    startLba = currentChunk.startLba,
+                                    endLba = currentChunk.endLba,
+                                    recoveryWindowStartLba = meta?.recoveryWindowStartLba,
+                                    recoveryWindowEndLba = meta?.recoveryWindowEndLba,
+                                    strategy = meta?.strategy,
+                                    rereadAttempts = meta?.rereadAttempts ?: 0,
+                                    recovered = meta?.recovered ?: false,
+                                    driftEvent = meta?.driftEvent,
+                                    cacheProbeResult = meta?.cacheProbeResult
+                                )
+                            )
+                            currentChunkConfidence = confidenceEvaluator.evaluateChunkConfidence(
+                                overlapMatchedImmediately = false,
+                                rereadsPerformed = meta?.rereadAttempts ?: 1,
+                                recoverySucceeded = meta?.recovered ?: false,
+                                driftEvent = meta?.driftEvent,
+                                instabilityType = null
+                            )
                         }
 
                         var trackConfidence = confidenceEvaluator.aggregateTrackConfidence(currentConfidence, currentChunkConfidence)
@@ -1141,19 +1302,34 @@ internal suspend fun ripTrack(
 }
 
 
+    internal var upfrontProbesExecutedCount: Int = 0
+        private set
+
+    internal var fastPathPromotedFromCache: Boolean = false
+        private set
+
     suspend fun startRipping(session: UsbReadSession) = withContext(Dispatchers.IO) {
+        val logger = DefaultForensicRipLogger()
+        val resolvedFirmware = driveFirmware ?: DeviceStateManager.driveStatus.value.info?.firmware
+
+        val cachedProfile: DriveProfile? = try {
+            profileRepository.getProfile(driveVendor, driveProduct, resolvedFirmware)
+        } catch (e: Exception) {
+            AppLogger.w("RipManager", "Could not read cached DriveProfile: ${e.message}")
+            null
+        }
+
         val driveOffset: Int = try {
-            DriveOffsetRepository(context).findOffset(driveVendor, driveProduct)?.offset ?: 0
+            DriveOffsetRepository(context).findOffset(driveVendor, driveProduct, resolvedFirmware)?.offset
+                ?: cachedProfile?.readOffsetSamples
+                ?: 0
         } catch (e: Exception) {
             AppLogger.w("RipManager", "Could not determine drive offset, defaulting to 0: ${e.message}")
-            0
+            cachedProfile?.readOffsetSamples ?: 0
         }
         AppLogger.d("RipManager", "Drive offset: $driveOffset samples")
 
         val config = RipConfig.from(driveOffset)
-
-        val logger = DefaultForensicRipLogger()
-        val driveFirmware = DeviceStateManager.driveStatus.value.info?.firmware
 
         var speedCmd: SetCdSpeedCommand? = null
         var currentDriveSpeed = DriveSpeed.SPEED_MAX
@@ -1182,7 +1358,6 @@ internal suspend fun ripTrack(
             currentDriveSpeed = newSpeed
         }
 
-
         val nowIso = java.time.ZonedDateTime.now(java.time.ZoneOffset.UTC).format(java.time.format.DateTimeFormatter.ISO_INSTANT)
 
         logger.record(RipLogEvent.DriveSpeedChanged(null, currentDriveSpeed, "rip_start"))
@@ -1198,7 +1373,7 @@ internal suspend fun ripTrack(
                 overlapSize = config.overlapSize,
                 driveVendor = driveVendor,
                 driveModel = driveProduct,
-                driveFirmware = driveFirmware,
+                driveFirmware = resolvedFirmware,
                 albumTitle = metadata.albumTitle,
                 artistName = metadata.artistName
             )
@@ -1209,7 +1384,8 @@ internal suspend fun ripTrack(
                 context,
                 outputFolderUriString,
                 metadata.artistName,
-                metadata.albumTitle
+                metadata.albumTitle,
+                resolver = directoryResolver
             )
         } catch (e: java.io.IOException) {
             AppLogger.e("RipManager", "Failed to set up output directory: ${e.message}")
@@ -1221,6 +1397,66 @@ internal suspend fun ripTrack(
 
         val metricsCollector = ReadSizeMetricsCollector()
         val allStreamingReads = mutableListOf<com.bitperfect.app.ripping.streaming.SequentialReadTelemetry>()
+
+        // Persistent Drive Characterization Lookup & Upfront Probing
+        upfrontProbesExecutedCount = 0
+        var initialCacheProbeResult: CacheProbeResult? = null
+        var initialReadSizeProfile: ReadSizeProfile? = null
+        var resolvedC2Supported = cachedProfile?.c2PointersSupported ?: false
+        var promotedFastChunkSize: Int
+        var sessionFastPathDowngraded = false
+
+        if (cachedProfile != null) {
+            fastPathPromotedFromCache = !cachedProfile.unstableSeeking
+            promotedFastChunkSize = maxOf(
+                config.chunkSize,
+                cachedProfile.maxReliableReadSize,
+                cachedProfile.preferredReadSize
+            ).coerceAtMost(MAX_PROMOTED_READ_SECTORS)
+            AppLogger.i(
+                "RipManager",
+                "Cached DriveProfile matched (${cachedProfile.compositeKey}): bypassing upfront probes; " +
+                    "fastPathChunk=$promotedFastChunkSize, cacheAhead=${cachedProfile.readAheadCacheSectors}, " +
+                    "c2=$resolvedC2Supported, offset=${cachedProfile.readOffsetSamples ?: driveOffset}"
+            )
+        } else {
+            fastPathPromotedFromCache = false
+            val firstQueuedIdx = (trackQueue.peek()?.minus(1) ?: 0).coerceIn(0, (toc.tracks.size - 1).coerceAtLeast(0))
+            if (toc.tracks.isNotEmpty()) {
+                val probeEntry = toc.tracks[firstQueuedIdx]
+                val probeNextLba = if (firstQueuedIdx + 1 < toc.tracks.size) {
+                    toc.tracks[firstQueuedIdx + 1].lba
+                } else {
+                    toc.effectiveAudioLeadOutLba
+                }
+                val (probeFirstLba, probeLastLba) = ripLbaRange(
+                    trackLba = probeEntry.lba,
+                    nextLba = probeNextLba,
+                    tocOffset = config.tocOffset,
+                    pregapOffset = toc.pregapOffset,
+                    isLastTrack = firstQueuedIdx == toc.tracks.lastIndex
+                )
+                if (probeLastLba > probeFirstLba) {
+                    upfrontProbesExecutedCount++
+                    initialCacheProbeResult = DefaultDriveCacheAnalyzer().probeCacheGeometry(
+                        probeStartLba = probeFirstLba,
+                        maxLbaExclusive = probeLastLba + 1
+                    ) { lba, count ->
+                        session.readSectors(lba, count)
+                    }
+                    resolvedC2Supported = session.probeC2Capability(probeFirstLba) ?: false
+                    initialReadSizeProfile = session.probeOptimalReadSize(
+                        probeLba = probeFirstLba,
+                        maxLbaExclusive = probeLastLba + 1,
+                        metricsCollector = metricsCollector
+                    )
+                }
+            }
+            promotedFastChunkSize = maxOf(
+                config.chunkSize,
+                initialReadSizeProfile?.maxReliableReadSize ?: FAST_PATH_CHUNK_SIZE_SECTORS
+            ).coerceAtMost(MAX_PROMOTED_READ_SECTORS)
+        }
 
         launch {
             try {
@@ -1248,11 +1484,11 @@ internal suspend fun ripTrack(
             }
         }
 
-
         val accurateRipUrl = AccurateRipService().getAccurateRipUrl(toc)
 
         var overreadBuffer: ByteArray? = null
         var lastRippedTrackNumber: Int? = null
+        val tracksRetriedWithParanoia = mutableSetOf<Int>()
         cachedJsonlFile = null
         cachedJsonlEntries = null
 
@@ -1266,6 +1502,7 @@ internal suspend fun ripTrack(
                 overreadBuffer = null
             }
 
+            val incomingOverreadForTrack = overreadBuffer
             val trackStartTimeMs = android.os.SystemClock.elapsedRealtime()
 
             val i = trackNumber - 1
@@ -1297,80 +1534,17 @@ internal suspend fun ripTrack(
                 String.format("%02d - %s.flac", trackNumber, safeTitle)
             }
 
-            albumDir?.findFile(filename)?.delete()
-            val destFile = albumDir?.createFile("audio/flac", filename)
-            if (destFile == null) {
-                AppLogger.e("RipManager", "Failed to create SAF destination for track $trackNumber")
-                updateTrackState(
-                    trackNumber = trackNumber,
-                    status = RipStatus.ERROR,
-                    progress = 0f,
-                    errorMessage = "Failed to create destination file",
-                    startLba = entry.lba,
-                    endLba = nextLba,
-                    totalSectors = totalSectors,
-                    sectorsRead = 0,
-                    totalSamples = totalSamples,
-                    durationSeconds = 0.0,
-                    extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0
-                )
-                continue
-            }
-
-
-            val ripResult = ripTrack(
-                context = context,
-                trackNumber = trackNumber,
-                i = i,
-                entry = entry,
-                nextLba = nextLba,
-                totalSectors = totalSectors,
-                totalSamples = totalSamples,
-                trackTitle = trackTitle,
-                lyricsResult = lyricsResult,
-                destFile = destFile,
-                config = config,
-                toc = toc,
-                metadata = metadata,
-                accurateRipUrl = accurateRipUrl,
-                artworkBytes = artworkBytes,
-                expectedChecksums = expectedChecksums,
-                activePressingCandidates = activePressingCandidates.toSet(),
-                session = session,
-                metricsCollector = metricsCollector,
-                logger = logger,
-                currentDriveSpeedParam = currentDriveSpeed,
-                onSpeedReduced = onSpeedReduced,
-                incomingOverreadBuffer = overreadBuffer,
-                isCancelled = { isCancelled },
-                trackStartTimeMs = trackStartTimeMs,
-                onProgress = { fraction, confidence, suspiciousRegions ->
-                    updateTrackState(
-                        trackNumber = trackNumber,
-                        status = RipStatus.RIPPING,
-                        progress = fraction,
-                        extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0,
-                        confidence = confidence,
-                        suspiciousRegions = suspiciousRegions
-                    )
-                }
-            )
-
-            when (ripResult) {
-                is TrackRipResult.Cancelled -> {
-                    destFile.delete()
-                    overreadBuffer = null
-                    break
-                }
-                is TrackRipResult.Failed -> {
-                    destFile.delete()
-                    overreadBuffer = null
-                    lastRippedTrackNumber = null
+            var passIsParanoiaRetry = false
+            while (true) {
+                albumDir?.findFile(filename)?.delete()
+                val destFile = albumDir?.createFile("audio/flac", filename)
+                if (destFile == null) {
+                    AppLogger.e("RipManager", "Failed to create SAF destination for track $trackNumber")
                     updateTrackState(
                         trackNumber = trackNumber,
                         status = RipStatus.ERROR,
                         progress = 0f,
-                        errorMessage = ripResult.reason,
+                        errorMessage = "Failed to create destination file",
                         startLba = entry.lba,
                         endLba = nextLba,
                         totalSectors = totalSectors,
@@ -1379,99 +1553,202 @@ internal suspend fun ripTrack(
                         durationSeconds = 0.0,
                         extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0
                     )
-                    continue
+                    break
                 }
-                is TrackRipResult.Success -> {
-                    overreadBuffer = ripResult.overreadBuffer
-                    lastRippedTrackNumber = trackNumber
-                    val sectorsRead = ripResult.sectorsRead
-                    val missingStartSectors = ripResult.missingStartSectors
-                    allStreamingReads.addAll(ripResult.streamingReads)
 
-                    updateTrackState(
-                        trackNumber = trackNumber,
-                        status = RipStatus.RIPPING,
-                        progress = sectorsRead.toFloat() / totalSectors,
-                        startLba = entry.lba,
-                        endLba = nextLba,
-                        totalSectors = totalSectors,
-                        sectorsRead = sectorsRead + missingStartSectors,
-                        totalSamples = totalSamples,
-                        durationSeconds = (sectorsRead + missingStartSectors).toLong() * 588L / 44100.0,
-                        extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0,
-                        confidence = ripResult.confidence,
-                        suspiciousRegions = ripResult.suspiciousRegions
-                    )
+                val usePromotedFastPath = fastPathPromotedFromCache && !sessionFastPathDowngraded && !passIsParanoiaRetry
+                val passFastChunkSize = if (passIsParanoiaRetry || sessionFastPathDowngraded) {
+                    config.chunkSize
+                } else {
+                    promotedFastChunkSize
+                }
+                val passFastOverlapSize = if (passIsParanoiaRetry || sessionFastPathDowngraded) {
+                    config.overlapSize
+                } else {
+                    minOf(config.overlapSize, FAST_PATH_OVERLAP_SIZE_SECTORS)
+                }
 
-                    MediaScannerHelper.scanSafUri(context, destFile.uri)
+                val ripResult = ripTrack(
+                    context = context,
+                    trackNumber = trackNumber,
+                    i = i,
+                    entry = entry,
+                    nextLba = nextLba,
+                    totalSectors = totalSectors,
+                    totalSamples = totalSamples,
+                    trackTitle = trackTitle,
+                    lyricsResult = lyricsResult,
+                    destFile = destFile,
+                    config = config,
+                    toc = toc,
+                    metadata = metadata,
+                    accurateRipUrl = accurateRipUrl,
+                    artworkBytes = artworkBytes,
+                    expectedChecksums = expectedChecksums,
+                    activePressingCandidates = activePressingCandidates.toSet(),
+                    session = session,
+                    metricsCollector = metricsCollector,
+                    logger = logger,
+                    currentDriveSpeedParam = currentDriveSpeed,
+                    onSpeedReduced = onSpeedReduced,
+                    incomingOverreadBuffer = incomingOverreadForTrack,
+                    isCancelled = { isCancelled },
+                    trackStartTimeMs = trackStartTimeMs,
+                    onProgress = { fraction, confidence, suspiciousRegions ->
+                        updateTrackState(
+                            trackNumber = trackNumber,
+                            status = RipStatus.RIPPING,
+                            progress = fraction,
+                            extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0,
+                            confidence = confidence,
+                            suspiciousRegions = suspiciousRegions
+                        )
+                    },
+                    fastPathChunkSize = passFastChunkSize,
+                    fastPathOverlapSize = passFastOverlapSize,
+                    promoteFastPathImmediately = usePromotedFastPath,
+                    useC2Pointers = resolvedC2Supported,
+                    onC2ReliabilityCompromised = { resolvedC2Supported = false }
+                )
 
-                    updateTrackState(trackNumber, RipStatus.VERIFYING, 1f, extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0)
+                when (ripResult) {
+                    is TrackRipResult.Cancelled -> {
+                        destFile.delete()
+                        overreadBuffer = null
+                        break
+                    }
+                    is TrackRipResult.Failed -> {
+                        destFile.delete()
+                        overreadBuffer = null
+                        lastRippedTrackNumber = null
+                        updateTrackState(
+                            trackNumber = trackNumber,
+                            status = RipStatus.ERROR,
+                            progress = 0f,
+                            errorMessage = ripResult.reason,
+                            startLba = entry.lba,
+                            endLba = nextLba,
+                            totalSectors = totalSectors,
+                            sectorsRead = 0,
+                            totalSamples = totalSamples,
+                            durationSeconds = 0.0,
+                            extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0
+                        )
+                        break
+                    }
+                    is TrackRipResult.Success -> {
+                        overreadBuffer = ripResult.overreadBuffer
+                        lastRippedTrackNumber = trackNumber
+                        val sectorsRead = ripResult.sectorsRead
+                        val missingStartSectors = ripResult.missingStartSectors
+                        allStreamingReads.addAll(ripResult.streamingReads)
 
-                    val verification = verifyTrack(
-                        trackNumber = trackNumber,
-                        checksumV1 = ripResult.checksumV1,
-                        checksumV2 = ripResult.checksumV2,
-                        activePressingCandidates = activePressingCandidates,
-                        expectedChecksums = expectedChecksums
-                    )
+                        updateTrackState(
+                            trackNumber = trackNumber,
+                            status = RipStatus.RIPPING,
+                            progress = sectorsRead.toFloat() / totalSectors,
+                            startLba = entry.lba,
+                            endLba = nextLba,
+                            totalSectors = totalSectors,
+                            sectorsRead = sectorsRead + missingStartSectors,
+                            totalSamples = totalSamples,
+                            durationSeconds = (sectorsRead + missingStartSectors).toLong() * 588L / 44100.0,
+                            extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0,
+                            confidence = ripResult.confidence,
+                            suspiciousRegions = ripResult.suspiciousRegions
+                        )
 
-                    updateTrackState(
-                        trackNumber = trackNumber,
-                        status = verification.finalStatus,
-                        progress = 1f,
-                        accurateRipUrl = accurateRipUrl,
-                        computedChecksumV1 = ripResult.checksumV1,
-                        computedChecksumV2 = ripResult.checksumV2,
-                        expectedChecksumsV1 = verification.allExpectedV1,
-                        expectedChecksumsV2 = verification.allExpectedV2,
-                        matchedVersion = verification.matchedVersion,
-                        arConfidence = verification.matchedConfidence,
-                        extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0
-                    )
+                        updateTrackState(trackNumber, RipStatus.VERIFYING, 1f, extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0)
 
-                    val currentState = _trackStates.value[trackNumber]
-                    if (currentState != null) {
-                        writeAccurateRipJsonl(albumDir, currentState, toc.tracks.size)
+                        val preVerifyCandidates = activePressingCandidates.toSet()
+                        val verification = verifyTrack(
+                            trackNumber = trackNumber,
+                            checksumV1 = ripResult.checksumV1,
+                            checksumV2 = ripResult.checksumV2,
+                            activePressingCandidates = activePressingCandidates,
+                            expectedChecksums = expectedChecksums
+                        )
 
-                        val accurateRipStatusString = when {
-                            currentState.status == RipStatus.SUCCESS -> buildString {
-                                append("VERIFIED (v${currentState.matchedVersion}")
-                                currentState.arConfidence?.let { append(", confidence $it") }
-                                append(")")
+                        if (verification.finalStatus == RipStatus.WARNING) {
+                            sessionFastPathDowngraded = true
+                            logger.record(RipLogEvent.FastPathStateChanged(trackNumber, false, "AccurateRipMismatch"))
+                            if ((ripResult.stats.fastPathChunks > 0 || usePromotedFastPath) &&
+                                !passIsParanoiaRetry &&
+                                tracksRetriedWithParanoia.add(trackNumber) &&
+                                !isCancelled
+                            ) {
+                                AppLogger.w(
+                                    "RipManager",
+                                    "AccurateRip checksum mismatch on track $trackNumber after fast-path extraction; downgrading to RecoveryCoordinator/OverlapVerifier and re-ripping"
+                                )
+                                activePressingCandidates.clear()
+                                activePressingCandidates.addAll(preVerifyCandidates)
+                                passIsParanoiaRetry = true
+                                continue
                             }
-                            currentState.expectedChecksumsV1.isNotEmpty() || currentState.expectedChecksumsV2.isNotEmpty() -> "MISMATCH"
-                            else -> "NOT_IN_DB"
                         }
 
-                        logger.record(RipLogEvent.TrackCompleted(
+                        MediaScannerHelper.scanSafUri(context, destFile.uri)
+
+                        updateTrackState(
                             trackNumber = trackNumber,
-                            confidence = currentState.confidence,
-                            rereads = currentState.suspiciousRegions.sumOf { it.rereadAttempts },
-                            suspiciousReads = currentState.suspiciousRegions.size,
-                            status = currentState.status,
-                            accurateRipStatus = accurateRipStatusString,
-                            arConfidence = currentState.arConfidence,
-                            computedChecksumV1 = currentState.computedChecksumV1,
-                            computedChecksumV2 = currentState.computedChecksumV2,
-                            expectedChecksumsV1 = currentState.expectedChecksumsV1,
-                            expectedChecksumsV2 = currentState.expectedChecksumsV2,
-                            startLba = currentState.startLba,
-                            endLba = currentState.endLba,
-                            totalSectors = currentState.totalSectors,
-                            sectorsRead = currentState.sectorsRead,
-                            durationSeconds = currentState.durationSeconds,
-                            extractionTimeSeconds = currentState.extractionTimeSeconds,
-                            summary = com.bitperfect.app.ripping.logging.RipLogEvent.TrackRipSummary(
-                                chunksRead = ripResult.stats.chunksRead,
-                                overlapVerifications = ripResult.stats.overlapVerifications,
-                                overlapFailures = ripResult.stats.overlapFailures,
-                                alignmentChecks = ripResult.stats.alignmentChecks,
-                                driftEvents = ripResult.stats.driftEvents,
-                                recoveryWindows = ripResult.stats.recoveryWindows,
-                                escalations = ripResult.stats.escalations,
-                                fastPathChunks = ripResult.stats.fastPathChunks
-                            )
-                        ))
+                            status = verification.finalStatus,
+                            progress = 1f,
+                            accurateRipUrl = accurateRipUrl,
+                            computedChecksumV1 = ripResult.checksumV1,
+                            computedChecksumV2 = ripResult.checksumV2,
+                            expectedChecksumsV1 = verification.allExpectedV1,
+                            expectedChecksumsV2 = verification.allExpectedV2,
+                            matchedVersion = verification.matchedVersion,
+                            arConfidence = verification.matchedConfidence,
+                            extractionTimeSeconds = (android.os.SystemClock.elapsedRealtime() - trackStartTimeMs) / 1000.0
+                        )
+
+                        val currentState = _trackStates.value[trackNumber]
+                        if (currentState != null) {
+                            writeAccurateRipJsonl(albumDir, currentState, toc.tracks.size)
+
+                            val accurateRipStatusString = when {
+                                currentState.status == RipStatus.SUCCESS -> buildString {
+                                    append("VERIFIED (v${currentState.matchedVersion}")
+                                    currentState.arConfidence?.let { append(", confidence $it") }
+                                    append(")")
+                                }
+                                currentState.expectedChecksumsV1.isNotEmpty() || currentState.expectedChecksumsV2.isNotEmpty() -> "MISMATCH"
+                                else -> "NOT_IN_DB"
+                            }
+
+                            logger.record(RipLogEvent.TrackCompleted(
+                                trackNumber = trackNumber,
+                                confidence = currentState.confidence,
+                                rereads = currentState.suspiciousRegions.sumOf { it.rereadAttempts },
+                                suspiciousReads = currentState.suspiciousRegions.size,
+                                status = currentState.status,
+                                accurateRipStatus = accurateRipStatusString,
+                                arConfidence = currentState.arConfidence,
+                                computedChecksumV1 = currentState.computedChecksumV1,
+                                computedChecksumV2 = currentState.computedChecksumV2,
+                                expectedChecksumsV1 = currentState.expectedChecksumsV1,
+                                expectedChecksumsV2 = currentState.expectedChecksumsV2,
+                                startLba = currentState.startLba,
+                                endLba = currentState.endLba,
+                                totalSectors = currentState.totalSectors,
+                                sectorsRead = currentState.sectorsRead,
+                                durationSeconds = currentState.durationSeconds,
+                                extractionTimeSeconds = currentState.extractionTimeSeconds,
+                                summary = com.bitperfect.app.ripping.logging.RipLogEvent.TrackRipSummary(
+                                    chunksRead = ripResult.stats.chunksRead,
+                                    overlapVerifications = ripResult.stats.overlapVerifications,
+                                    overlapFailures = ripResult.stats.overlapFailures,
+                                    alignmentChecks = ripResult.stats.alignmentChecks,
+                                    driftEvents = ripResult.stats.driftEvents,
+                                    recoveryWindows = ripResult.stats.recoveryWindows,
+                                    escalations = ripResult.stats.escalations,
+                                    fastPathChunks = ripResult.stats.fastPathChunks
+                                )
+                            ))
+                        }
+                        break
                     }
                 }
             }
@@ -1479,13 +1756,31 @@ internal suspend fun ripTrack(
 
         if (!isCancelled) {
             val profiler = DefaultAtomicReadProfiler()
-            val profile = profiler.analyze(metricsCollector.build())
+            val runtimeMetrics = metricsCollector.build()
+            val profile = if (runtimeMetrics.isNotEmpty()) {
+                profiler.analyze(runtimeMetrics)
+            } else {
+                initialReadSizeProfile ?: profiler.analyze(emptyList())
+            }
             AppLogger.d("RipManager", "[AtomicReadProfiler] Final Profile: preferredReadSize=${profile.preferredReadSize} maxReliableReadSize=${profile.maxReliableReadSize} unstableSizes=${profile.unstableSizes}")
 
             val cacheProbeResult = _trackStates.value.values
                 .flatMap { it.suspiciousRegions }
                 .mapNotNull { it.cacheProbeResult }
                 .lastOrNull()
+                ?: initialCacheProbeResult
+                ?: cachedProfile?.let {
+                    CacheProbeResult(
+                        status = if (it.likelyCachesAudio) CacheStatus.CACHE_CONFIRMED else CacheStatus.CACHE_UNLIKELY,
+                        suspicionScore = if (it.likelyCachesAudio) 1.0f else 0.0f,
+                        identicalRereadCount = 0,
+                        averageInitialReadLatencyMs = 0.0,
+                        averageRereadLatencyMs = 0.0,
+                        rereadTimingVarianceMs = 0.0,
+                        readAheadCacheSectors = it.readAheadCacheSectors,
+                        cacheFlushThresholdSectors = it.cacheFlushThresholdSectors
+                    )
+                }
 
             val streamingBehaviorAnalyzer = com.bitperfect.app.ripping.streaming.DefaultStreamingBehaviorAnalyzer()
             val totalRereads = _trackStates.value.values.sumOf { state -> state.suspiciousRegions.sumOf { it.rereadAttempts } }
@@ -1497,19 +1792,44 @@ internal suspend fun ripTrack(
             )
 
             val driveProfiler = com.bitperfect.app.ripping.capability.DefaultDriveProfiler()
-            val driveInfo = DeviceStateManager.driveStatus.value.info ?: com.bitperfect.app.usb.DriveInfo(
+            val driveInfo = DeviceStateManager.driveStatus.value.info?.let {
+                if (it.vendor == driveVendor && it.model == driveProduct) it else null
+            } ?: com.bitperfect.app.usb.DriveInfo(
                 vendor = driveVendor,
                 model = driveProduct,
-                firmware = null,
+                firmware = resolvedFirmware,
                 isOptical = true
             )
 
-            val finalProfile = driveProfiler.buildProfile(
+            val builtProfile = driveProfiler.buildProfile(
                 driveInfo = driveInfo,
                 cacheProbeResult = cacheProbeResult,
                 streamingAnalysisResult = globalStreamingResult,
-                readSizeProfile = profile
+                readSizeProfile = profile,
+                c2PointersSupported = resolvedC2Supported,
+                readOffsetSamples = driveOffset
             )
+            val finalProfile = if (sessionFastPathDowngraded) {
+                builtProfile.copy(
+                    preferredReadSize = config.chunkSize,
+                    unstableSeeking = true,
+                    unstableSizes = builtProfile.unstableSizes + (cachedProfile?.unstableSizes ?: emptySet())
+                )
+            } else if (cachedProfile != null) {
+                builtProfile.copy(
+                    maxReliableReadSize = maxOf(builtProfile.maxReliableReadSize, cachedProfile.maxReliableReadSize),
+                    preferredReadSize = maxOf(builtProfile.preferredReadSize, cachedProfile.preferredReadSize),
+                    unstableSizes = builtProfile.unstableSizes + cachedProfile.unstableSizes
+                )
+            } else {
+                builtProfile
+            }
+
+            try {
+                profileRepository.saveProfile(finalProfile)
+            } catch (e: Exception) {
+                AppLogger.w("RipManager", "Failed to persist DriveProfile: ${e.message}")
+            }
 
             logger.record(RipLogEvent.DriveAnalysisCompleted(
                 profile = finalProfile,

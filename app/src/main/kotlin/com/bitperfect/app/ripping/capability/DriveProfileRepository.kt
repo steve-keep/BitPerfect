@@ -1,16 +1,23 @@
 package com.bitperfect.app.ripping.capability
 
 import android.content.Context
+import com.bitperfect.core.services.DriveOffsetRepository
 import com.bitperfect.core.utils.AppLogger
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
 interface DriveProfileRepository {
     fun getProfile(driveId: String): DriveProfile?
+    fun getProfile(vendorId: String, productId: String, productRevision: String?): DriveProfile? =
+        getProfile(DriveProfile.buildCompositeKey(vendorId, productId, productRevision))
     fun saveProfile(profile: DriveProfile)
 }
 
-class DefaultDriveProfileRepository(private val context: Context) : DriveProfileRepository {
+class DefaultDriveProfileRepository(
+    private val context: Context,
+    private val driveOffsetRepository: DriveOffsetRepository? = null
+) : DriveProfileRepository {
 
     private val directory: File by lazy {
         File(context.filesDir, "drive_profiles").apply {
@@ -21,17 +28,42 @@ class DefaultDriveProfileRepository(private val context: Context) : DriveProfile
     }
 
     override fun getProfile(driveId: String): DriveProfile? {
-        val file = File(directory, "$driveId.json")
-        if (!file.exists()) return null
+        val normalizedKey = normalizeKeyOrPath(driveId)
+        val compositeFile = File(directory, "${toSafeFilename(normalizedKey)}.json")
+        val legacyFile = File(directory, "$driveId.json")
+        val file = when {
+            compositeFile.exists() -> compositeFile
+            legacyFile.exists() -> legacyFile
+            else -> return null
+        }
 
         return try {
             val jsonText = file.readText()
             val json = JSONObject(jsonText)
 
+            val unstableSizes = mutableSetOf<Int>()
+            val unstableArr = json.optJSONArray("unstableSizes")
+            if (unstableArr != null) {
+                for (idx in 0 until unstableArr.length()) {
+                    unstableSizes.add(unstableArr.optInt(idx))
+                }
+            }
+
+            val vendor = json.getString("vendor")
+            val model = json.getString("model")
+            val firmware = if (json.has("firmware") && !json.isNull("firmware")) json.getString("firmware") else null
+
+            val offsetFromPrefsOrRepo = resolveDriveOffset(vendor, model, firmware)
+            val savedOffset = if (json.has("readOffsetSamples") && !json.isNull("readOffsetSamples")) {
+                json.getInt("readOffsetSamples")
+            } else {
+                null
+            }
+
             val profile = DriveProfile(
-                vendor = json.getString("vendor"),
-                model = json.getString("model"),
-                firmware = if (json.has("firmware") && !json.isNull("firmware")) json.getString("firmware") else null,
+                vendor = vendor,
+                model = model,
+                firmware = firmware,
                 preferredReadSize = json.getInt("preferredReadSize"),
                 maxReliableReadSize = json.getInt("maxReliableReadSize"),
                 supportsStreaming = json.getBoolean("supportsStreaming"),
@@ -40,10 +72,18 @@ class DefaultDriveProfileRepository(private val context: Context) : DriveProfile
                 unstableSeeking = json.getBoolean("unstableSeeking"),
                 retrySuccessRate = json.getDouble("retrySuccessRate").toFloat(),
                 overlapInstabilityRate = json.getDouble("overlapInstabilityRate").toFloat(),
-                profileVersion = json.optInt("profileVersion", 1)
+                profileVersion = json.optInt("profileVersion", 1),
+                readAheadCacheSectors = json.optInt("readAheadCacheSectors", 0),
+                cacheFlushThresholdSectors = json.optInt("cacheFlushThresholdSectors", 0),
+                c2PointersSupported = json.optBoolean("c2PointersSupported", false),
+                unstableSizes = unstableSizes,
+                readOffsetSamples = offsetFromPrefsOrRepo ?: savedOffset
             )
 
-            AppLogger.d(TAG, "Loaded existing drive profile\nprofileVersion=${profile.profileVersion}\ndriveId=$driveId")
+            AppLogger.d(
+                TAG,
+                "Loaded existing drive profile\nprofileVersion=${profile.profileVersion}\ndriveId=${profile.compositeKey}"
+            )
             profile
         } catch (e: Exception) {
             AppLogger.e(TAG, "Failed to load profile for $driveId", e)
@@ -51,12 +91,27 @@ class DefaultDriveProfileRepository(private val context: Context) : DriveProfile
         }
     }
 
-    override fun saveProfile(profile: DriveProfile) {
-        val driveId = listOfNotNull(profile.vendor, profile.model, profile.firmware).joinToString("_").lowercase().replace(" ", "")
+    override fun getProfile(vendorId: String, productId: String, productRevision: String?): DriveProfile? {
+        val compositeKey = DriveProfile.buildCompositeKey(vendorId, productId, productRevision)
+        getProfile(compositeKey)?.let { return it }
 
-        val file = File(directory, "$driveId.json")
+        val legacyKey = listOfNotNull(vendorId, productId, productRevision)
+            .joinToString("_")
+            .lowercase()
+            .replace(" ", "")
+        return getProfile(legacyKey)
+    }
+
+    override fun saveProfile(profile: DriveProfile) {
+        val compositeKey = profile.compositeKey
+        val resolvedOffset = profile.readOffsetSamples ?: resolveDriveOffset(profile.vendor, profile.model, profile.firmware)
+        val file = File(directory, "${toSafeFilename(compositeKey)}.json")
         try {
+            val unstableArr = JSONArray().apply {
+                profile.unstableSizes.sorted().forEach { put(it) }
+            }
             val json = JSONObject().apply {
+                put("driveKey", compositeKey)
                 put("vendor", profile.vendor)
                 put("model", profile.model)
                 put("firmware", profile.firmware)
@@ -70,13 +125,50 @@ class DefaultDriveProfileRepository(private val context: Context) : DriveProfile
                 put("retrySuccessRate", profile.retrySuccessRate.toDouble())
                 put("overlapInstabilityRate", profile.overlapInstabilityRate.toDouble())
                 put("profileVersion", profile.profileVersion)
+                put("readAheadCacheSectors", profile.readAheadCacheSectors)
+                put("cacheFlushThresholdSectors", profile.cacheFlushThresholdSectors)
+                put("c2PointersSupported", profile.c2PointersSupported)
+                put("unstableSizes", unstableArr)
+                if (resolvedOffset != null) {
+                    put("readOffsetSamples", resolvedOffset)
+                } else {
+                    put("readOffsetSamples", JSONObject.NULL)
+                }
             }
 
             file.writeText(json.toString(2))
         } catch (e: Exception) {
-            AppLogger.e(TAG, "Failed to save profile for $driveId", e)
+            AppLogger.e(TAG, "Failed to save profile for $compositeKey", e)
         }
     }
+
+    private fun resolveDriveOffset(vendor: String, model: String, firmware: String?): Int? {
+        driveOffsetRepository?.findOffset(vendor, model, firmware)?.offset?.let { return it }
+        return try {
+            val prefs = context.getSharedPreferences("calibrated_offsets_prefs", Context.MODE_PRIVATE)
+            val composite = DriveOffsetRepository.buildCompositeKey(vendor, model, firmware)
+            val legacy = "${vendor.trim().lowercase()}_${model.trim().lowercase()}"
+            when {
+                !firmware.isNullOrBlank() && prefs.contains(composite) -> prefs.getInt(composite, 0)
+                prefs.contains(legacy) -> prefs.getInt(legacy, 0)
+                else -> null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun normalizeKeyOrPath(rawKey: String): String {
+        val parts = rawKey.split(":")
+        return if (parts.size == 3) {
+            DriveProfile.buildCompositeKey(parts[0], parts[1], parts[2])
+        } else {
+            rawKey.trim().lowercase()
+        }
+    }
+
+    private fun toSafeFilename(key: String): String =
+        key.replace("/", "%2F").replace("\\", "%5C")
 
     companion object {
         private const val TAG = "DriveProfileRepository"

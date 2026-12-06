@@ -72,6 +72,10 @@ class DefaultForensicRipLogger : ForensicRipLogger {
             val cacheStatusStr = if (p.likelyCachesAudio) "CACHE_CONFIRMED" else "CACHE_UNLIKELY"
             sb.append("[US-012]\n")
             sb.append("Cache Status: $cacheStatusStr\n")
+            if (p.readAheadCacheSectors > 0 || p.cacheFlushThresholdSectors > 0) {
+                sb.append("Read-Ahead Cache: ${p.readAheadCacheSectors} sectors\n")
+                sb.append("Cache Flush Threshold: ${p.cacheFlushThresholdSectors} sectors\n")
+            }
 
             if (driveAnalysis.cacheProbeResult != null) {
                 val cpr = driveAnalysis.cacheProbeResult
@@ -109,10 +113,12 @@ class DefaultForensicRipLogger : ForensicRipLogger {
             }
 
             sb.append("[US-015]\n")
+            sb.append("Drive Key: ${p.compositeKey}\n")
             sb.append("Supports Streaming: ${if (p.supportsStreaming) "Yes" else "No"}\n")
             sb.append("Likely Caches Audio: ${if (p.likelyCachesAudio) "Yes" else "No"}\n")
             sb.append("Stable Large Reads: ${if (p.stableLargeReads) "Yes" else "No"}\n")
-            sb.append("Unstable Seeking: ${if (p.unstableSeeking) "Yes" else "No"}\n\n")
+            sb.append("Unstable Seeking: ${if (p.unstableSeeking) "Yes" else "No"}\n")
+            sb.append("C2 Pointers Supported: ${if (p.c2PointersSupported) "Yes" else "No"}\n\n")
         }
 
         val trackStartEvents = events.filterIsInstance<RipLogEvent.TrackStarted>().associateBy { it.trackNumber }

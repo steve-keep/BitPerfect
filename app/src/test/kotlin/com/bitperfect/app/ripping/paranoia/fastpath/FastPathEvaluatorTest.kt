@@ -94,4 +94,28 @@ class FastPathEvaluatorTest {
         assertTrue(evaluator.state.eligible)
         assertFalse(evaluator.state.hasRecentAnomalies)
     }
+
+    @Test
+    fun `initiallyPromoted starts eligible and revokes on SCSI sense, C2, or AccurateRip mismatch`() {
+        val evaluator = FastPathEvaluator(initiallyPromoted = true)
+        assertTrue(evaluator.state.eligible)
+
+        evaluator.reportSenseError()
+        assertFalse(evaluator.state.eligible)
+        assertTrue(evaluator.state.hasRecentAnomalies)
+
+        evaluator.promoteFromCachedProfile()
+        assertTrue(evaluator.state.eligible)
+
+        evaluator.reportC2Error()
+        assertFalse(evaluator.state.eligible)
+        assertTrue(evaluator.state.hasRecentAnomalies)
+
+        evaluator.promoteFromCachedProfile()
+        assertTrue(evaluator.state.eligible)
+
+        evaluator.reportAccurateRipMismatch()
+        assertFalse(evaluator.state.eligible)
+        assertTrue(evaluator.state.hasRecentAnomalies)
+    }
 }

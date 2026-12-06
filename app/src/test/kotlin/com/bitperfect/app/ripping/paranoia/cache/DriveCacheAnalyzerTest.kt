@@ -41,5 +41,59 @@ class DriveCacheAnalyzerTest {
         // Ratio ~ 0.95 (+0.0), 0 identical (+0.0), variance > 2.0 (+0.0) -> sum = 0.0
         assertEquals(CacheStatus.CACHE_UNLIKELY, result.status)
         assertEquals(0.0f, result.suspicionScore, 0.01f)
+        assertEquals(0, result.readAheadCacheSectors)
+        assertEquals(0, result.cacheFlushThresholdSectors)
+    }
+
+    @Test
+    fun `probeCacheGeometry measures readAheadCacheSectors and cacheFlushThresholdSectors on latency collapse`() {
+        var fakeClockMs = 0.0
+        val sectorPcm = ByteArray(2352) { 0x42 }
+        var cache150Valid = false
+
+        val result = analyzer.probeCacheGeometry(
+            probeStartLba = 150,
+            maxLbaExclusive = 500,
+            clockMs = { fakeClockMs },
+            readSectors = { lba, _ ->
+                val dt = when {
+                    lba == 150 && !cache150Valid -> {
+                        cache150Valid = true
+                        20.0 // initial / post-flush read primes cache
+                    }
+                    lba == 150 -> 0.5 // fast cache hit
+                    lba in 151..182 -> 0.5 // read-ahead window covers up to +32
+                    lba >= 150 + 64 -> {
+                        cache150Valid = false // seek >= 64 flushes cached 150
+                        20.0
+                    }
+                    else -> 20.0
+                }
+                fakeClockMs += dt
+                sectorPcm
+            }
+        )
+
+        assertEquals(CacheStatus.CACHE_CONFIRMED, result.status)
+        assertEquals(32, result.readAheadCacheSectors)
+        assertEquals(64, result.cacheFlushThresholdSectors)
+    }
+
+    @Test
+    fun `probeCacheGeometry reports zero geometry when drive does not cache rereads`() {
+        var fakeClockMs = 0.0
+        val result = analyzer.probeCacheGeometry(
+            probeStartLba = 150,
+            maxLbaExclusive = 500,
+            clockMs = { fakeClockMs },
+            readSectors = { lba, _ ->
+                fakeClockMs += 15.0
+                ByteArray(2352) { (lba + it).toByte() }
+            }
+        )
+
+        assertEquals(CacheStatus.CACHE_UNLIKELY, result.status)
+        assertEquals(0, result.readAheadCacheSectors)
+        assertEquals(0, result.cacheFlushThresholdSectors)
     }
 }

@@ -16,5 +16,18 @@ data class DriveProfile(
     val retrySuccessRate: Float,
     val overlapInstabilityRate: Float,
 
-    val profileVersion: Int = 1
-)
+    val profileVersion: Int = 2,
+    val readAheadCacheSectors: Int = 0,
+    val cacheFlushThresholdSectors: Int = 0,
+    val c2PointersSupported: Boolean = false,
+    val unstableSizes: Set<Int> = emptySet(),
+    val readOffsetSamples: Int? = null
+) {
+    val compositeKey: String
+        get() = buildCompositeKey(vendor, model, firmware)
+
+    companion object {
+        fun buildCompositeKey(vendorId: String, productId: String, productRevision: String?): String =
+            "${vendorId.trim().lowercase()}:${productId.trim().lowercase()}:${productRevision?.trim()?.lowercase() ?: ""}"
+    }
+}

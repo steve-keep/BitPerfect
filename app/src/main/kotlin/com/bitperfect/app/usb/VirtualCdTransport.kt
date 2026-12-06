@@ -122,6 +122,22 @@ class VirtualCdTransport(
     var readCdCommandCount: Int = 0
         private set
 
+    enum class C2SimulationMode {
+        NORMAL,
+        UNSUPPORTED,
+        ERRATIC,
+        ZEROED_ON_ERROR
+    }
+
+    @Volatile
+    var c2SimulationMode: C2SimulationMode = C2SimulationMode.NORMAL
+
+    @Volatile
+    var modeSenseReportsC2: Boolean = true
+
+    private val injectedC2ErrorLbas = mutableSetOf<Int>()
+    private val injectedSenseErrors = mutableMapOf<Int, MutableList<Triple<Int, Int, Int>>>()
+
     private var pendingOutStalls: Int = 0
     private var persistentOutStall: Boolean = false
     private var pendingDataInStalls: Int = 0
@@ -132,6 +148,21 @@ class VirtualCdTransport(
     private var pendingPhaseErrors: Int = 0
     private var corruptNextCswTag: Int? = null
     private var corruptNextCswSignature: Int? = null
+
+    fun injectC2ErrorAtLba(lba: Int) = synchronized(lock) {
+        injectedC2ErrorLbas.add(lba)
+    }
+
+    fun injectSenseErrorAtLba(
+        lba: Int,
+        senseKey: Int = 0x03,
+        asc: Int = 0x11,
+        ascq: Int = 0x05,
+        count: Int = 1
+    ) = synchronized(lock) {
+        val list = injectedSenseErrors.getOrPut(lba) { mutableListOf() }
+        repeat(count) { list.add(Triple(senseKey, asc, ascq)) }
+    }
 
     fun injectBulkOutStall(count: Int = 1, persistent: Boolean = false) = synchronized(lock) {
         pendingOutStalls = count
@@ -357,19 +388,65 @@ class VirtualCdTransport(
                         pendingCsw = buildCsw(tag, residue, 0x00)
                     }
                 }
+                0x5A -> { // MODE SENSE (10)
+                    val pageCode = buffer[17].toInt() and 0x3F
+                    val allocLen = ((buffer[22].toInt() and 0xFF) shl 8) or (buffer[23].toInt() and 0xFF)
+                    if (pageCode == 0x2A || pageCode == 0x3F) {
+                        val page = ByteArray(32)
+                        val modeDataLen = page.size - 2
+                        page[0] = (modeDataLen shr 8).toByte()
+                        page[1] = (modeDataLen and 0xFF).toByte()
+                        // Page 0x2A starts at offset 8 (0 block descriptor length)
+                        page[8] = 0x2A.toByte()
+                        page[9] = 22
+                        page[8 + 5] = if (modeSenseReportsC2) 0x10.toByte() else 0x00.toByte()
+                        val resp = if (page.size > allocLen) page.copyOf(allocLen) else page
+                        pendingResponse = resp
+                        pendingCsw = buildCsw(tag, maxOf(0, expectedTransferLength - resp.size), 0x00)
+                    } else {
+                        lastSenseKey = 0x05
+                        lastAsc = 0x24
+                        lastAscq = 0x00
+                        pendingResponse = ByteArray(0)
+                        pendingCsw = buildCsw(tag, expectedTransferLength, 0x01)
+                    }
+                }
                 0xBE -> { // READ CD
                     readCdCommandCount++
+                    val flagsByte = buffer[24].toInt() and 0xFF
+                    val includeC2 = (flagsByte and 0x06) != 0
+                    val startLba = ((buffer[17].toInt() and 0xFF) shl 24) or
+                        ((buffer[18].toInt() and 0xFF) shl 16) or
+                        ((buffer[19].toInt() and 0xFF) shl 8) or
+                        (buffer[20].toInt() and 0xFF)
+                    val sectorCount = ((buffer[21].toInt() and 0xFF) shl 16) or
+                        ((buffer[22].toInt() and 0xFF) shl 8) or
+                        (buffer[23].toInt() and 0xFF)
+
+                    val queuedSense = (startLba until (startLba + sectorCount)).firstNotNullOfOrNull { targetLba ->
+                        val q = injectedSenseErrors[targetLba]
+                        if (q != null && q.isNotEmpty()) q.removeAt(0) else null
+                    }
+
                     if (trayOpen || spinUpPollsRemaining > 0 || unitAttentionPending) {
                         pendingResponse = ByteArray(0)
                         pendingCsw = buildCsw(tag, expectedTransferLength, 0x01)
+                    } else if (queuedSense != null) {
+                        lastSenseKey = queuedSense.first
+                        lastAsc = queuedSense.second
+                        lastAscq = queuedSense.third
+                        pendingResponse = ByteArray(0)
+                        pendingCsw = buildCsw(tag, expectedTransferLength, 0x01)
+                    } else if (includeC2 && c2SimulationMode == C2SimulationMode.UNSUPPORTED) {
+                        lastSenseKey = 0x05
+                        lastAsc = 0x24
+                        lastAscq = 0x00
+                        pendingResponse = ByteArray(0)
+                        pendingCsw = buildCsw(tag, expectedTransferLength, 0x01)
+                    } else if (includeC2) {
+                        pendingResponse = synthesizeSectorsWithC2(startLba, sectorCount)
+                        pendingCsw = buildCsw(tag, 0, 0x00)
                     } else {
-                        val startLba = ((buffer[17].toInt() and 0xFF) shl 24) or
-                            ((buffer[18].toInt() and 0xFF) shl 16) or
-                            ((buffer[19].toInt() and 0xFF) shl 8) or
-                            (buffer[20].toInt() and 0xFF)
-                        val sectorCount = ((buffer[21].toInt() and 0xFF) shl 16) or
-                            ((buffer[22].toInt() and 0xFF) shl 8) or
-                            (buffer[23].toInt() and 0xFF)
                         val data = synthesizeSectors(startLba, sectorCount)
                         pendingResponse = data
                         pendingCsw = buildCsw(tag, 0, 0x00)
@@ -652,6 +729,34 @@ class VirtualCdTransport(
             }
         }
         return pcm
+    }
+
+    internal fun synthesizeSectorsWithC2(startLba: Int, sectorCount: Int): ByteArray {
+        val pcm = synthesizeSectors(startLba, sectorCount)
+        val combined = ByteArray(sectorCount * ReadCdCommand.BYTES_PER_SECTOR_WITH_C2)
+        for (s in 0 until sectorCount) {
+            val dstOffset = s * ReadCdCommand.BYTES_PER_SECTOR_WITH_C2
+            System.arraycopy(pcm, s * 2352, combined, dstOffset, 2352)
+            val lba = startLba + s
+            val c2Offset = dstOffset + 2352
+            when (c2SimulationMode) {
+                C2SimulationMode.ERRATIC -> {
+                    // Flood C2 bitfields with bogus 0xFF noise on every sector
+                    for (b in 0 until ReadCdCommand.C2_BYTES_PER_SECTOR) {
+                        combined[c2Offset + b] = 0xFF.toByte()
+                    }
+                }
+                C2SimulationMode.ZEROED_ON_ERROR -> {
+                    // Always zeroes even if LBA was injected
+                }
+                C2SimulationMode.NORMAL, C2SimulationMode.UNSUPPORTED -> {
+                    if (injectedC2ErrorLbas.remove(lba)) {
+                        combined[c2Offset] = 0x01.toByte()
+                    }
+                }
+            }
+        }
+        return combined
     }
 
     companion object {

@@ -3,9 +3,33 @@ package com.bitperfect.app.ripping.paranoia.fastpath
 import com.bitperfect.core.utils.AppLogger
 import com.bitperfect.app.ripping.paranoia.RipConfidence
 
-class FastPathEvaluator {
-    var state = FastPathState()
+class FastPathEvaluator(
+    initiallyPromoted: Boolean = false
+) {
+    var state = if (initiallyPromoted) {
+        FastPathState(
+            stableChunkCount = 3,
+            consecutiveImmediateMatches = 3,
+            hasRecentAnomalies = false,
+            eligible = true
+        )
+    } else {
+        FastPathState()
+    }
         private set
+
+    fun promoteFromCachedProfile() {
+        val wasEligible = state.eligible
+        state = state.copy(
+            stableChunkCount = maxOf(state.stableChunkCount, 3),
+            consecutiveImmediateMatches = maxOf(state.consecutiveImmediateMatches, 3),
+            hasRecentAnomalies = false,
+            eligible = true
+        )
+        if (!wasEligible) {
+            AppLogger.d("FastPathEvaluator", "[US-022] Fast-path promoted immediately from cached DriveProfile")
+        }
+    }
 
     fun reportMatch(confidence: RipConfidence = RipConfidence.HIGH) {
         if (confidence != RipConfidence.HIGH) {
@@ -45,6 +69,18 @@ class FastPathEvaluator {
 
     fun reportConfidenceDowngrade() {
         revoke("ConfidenceDowngrade")
+    }
+
+    fun reportSenseError() {
+        revoke("ScsiSenseError")
+    }
+
+    fun reportC2Error() {
+        revoke("C2ErrorFlag")
+    }
+
+    fun reportAccurateRipMismatch() {
+        revoke("AccurateRipMismatch")
     }
 
     private fun revoke(reason: String) {

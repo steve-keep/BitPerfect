@@ -305,4 +305,54 @@ class UsbReadSessionTest {
             0x02, 0x01, 0x00, 0x02, null, 0, DefaultUsbTransport.CONTROL_TIMEOUT_MS
         )
     }
+
+    @Test
+    fun `probeC2Capability detects normal vs unsupported vs erratic C2 reporting`() {
+        val normalTransport = VirtualCdTransport(VirtualDiscPreset.QUICK_TEST_DISC)
+        val normalSession = UsbReadSession.createForTest(normalTransport)
+        assertEquals(true, normalSession.probeC2Capability(150))
+
+        val unsupportedTransport = VirtualCdTransport(VirtualDiscPreset.QUICK_TEST_DISC).apply {
+            modeSenseReportsC2 = false
+        }
+        assertEquals(false, UsbReadSession.createForTest(unsupportedTransport).probeC2Capability(150))
+
+        val erraticTransport = VirtualCdTransport(VirtualDiscPreset.QUICK_TEST_DISC).apply {
+            c2SimulationMode = VirtualCdTransport.C2SimulationMode.ERRATIC
+        }
+        assertEquals(false, UsbReadSession.createForTest(erraticTransport).probeC2Capability(150))
+    }
+
+    @Test
+    fun `readSectorsWithC2 surfaces injected C2 error flags and SCSI sense errors`() {
+        val transport = VirtualCdTransport(VirtualDiscPreset.QUICK_TEST_DISC)
+        transport.injectC2ErrorAtLba(151)
+        transport.injectSenseErrorAtLba(160, senseKey = 0x03, asc = 0x11, ascq = 0x05, count = 1)
+        val session = UsbReadSession.createForTest(transport)
+
+        val clean = session.readSectorsWithC2(150, 1)
+        assertNotNull(clean?.pcm)
+        assertFalse(clean!!.c2ErrorDetected)
+
+        val c2Err = session.readSectorsWithC2(151, 2)
+        assertNotNull(c2Err?.pcm)
+        assertTrue(c2Err!!.c2ErrorDetected)
+
+        val senseErrRead = session.readSectorsWithC2(160, 1)
+        assertNotNull(senseErrRead?.pcm)
+        assertNotNull(senseErrRead?.scsiSenseError)
+        assertEquals(0x03, senseErrRead!!.scsiSenseError!!.senseKey)
+        assertEquals(0x11, senseErrRead.scsiSenseError!!.asc)
+    }
+
+    @Test
+    fun `probeOptimalReadSize identifies max reliable sector count`() {
+        val transport = VirtualCdTransport(VirtualDiscPreset.QUICK_TEST_DISC)
+        val session = UsbReadSession.createForTest(transport)
+        val profile = session.probeOptimalReadSize(probeLba = 150, maxLbaExclusive = 300)
+
+        assertNotNull(profile)
+        assertEquals(64, profile!!.maxReliableReadSize)
+        assertEquals(64, profile.preferredReadSize)
+    }
 }

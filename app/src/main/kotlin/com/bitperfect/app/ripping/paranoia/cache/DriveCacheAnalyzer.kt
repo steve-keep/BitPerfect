@@ -5,6 +5,19 @@ import kotlin.math.pow
 
 interface DriveCacheAnalyzer {
     fun analyze(attempts: List<ReadAttempt>): CacheProbeResult
+    fun probeCacheGeometry(
+        probeStartLba: Int,
+        maxLbaExclusive: Int,
+        clockMs: () -> Double = { System.nanoTime() / 1_000_000.0 },
+        readSectors: (lba: Int, count: Int) -> ByteArray?
+    ): CacheProbeResult = CacheProbeResult(
+        status = CacheStatus.CACHE_UNLIKELY,
+        suspicionScore = 0.0f,
+        identicalRereadCount = 0,
+        averageInitialReadLatencyMs = 0.0,
+        averageRereadLatencyMs = 0.0,
+        rereadTimingVarianceMs = 0.0
+    )
 }
 
 class DefaultDriveCacheAnalyzer : DriveCacheAnalyzer {
@@ -17,7 +30,9 @@ class DefaultDriveCacheAnalyzer : DriveCacheAnalyzer {
                 identicalRereadCount = 0,
                 averageInitialReadLatencyMs = attempts.firstOrNull()?.durationMs ?: 0.0,
                 averageRereadLatencyMs = 0.0,
-                rereadTimingVarianceMs = 0.0
+                rereadTimingVarianceMs = 0.0,
+                readAheadCacheSectors = 0,
+                cacheFlushThresholdSectors = 0
             )
         }
 
@@ -69,13 +84,19 @@ class DefaultDriveCacheAnalyzer : DriveCacheAnalyzer {
             else -> CacheStatus.CACHE_UNLIKELY
         }
 
+        val windowSpanSectors = attempts.maxOfOrNull { (it.endLba - it.startLba).coerceAtLeast(1) } ?: 0
+        val estimatedCacheSectors = if (status != CacheStatus.CACHE_UNLIKELY) windowSpanSectors else 0
+        val estimatedFlushThreshold = if (status != CacheStatus.CACHE_UNLIKELY) maxOf(estimatedCacheSectors * 2, 64) else 0
+
         val result = CacheProbeResult(
             status = status,
             suspicionScore = score,
             identicalRereadCount = identicalCount,
             averageInitialReadLatencyMs = initialLatency,
             averageRereadLatencyMs = avgRereadLatency,
-            rereadTimingVarianceMs = variance
+            rereadTimingVarianceMs = variance,
+            readAheadCacheSectors = estimatedCacheSectors,
+            cacheFlushThresholdSectors = estimatedFlushThreshold
         )
 
         if (status != CacheStatus.CACHE_UNLIKELY) {
@@ -89,10 +110,127 @@ class DefaultDriveCacheAnalyzer : DriveCacheAnalyzer {
                 "identicalAttempts=\$identicalCount " +
                 "latencyRatio=\$latencyStr " +
                 "status=\$status " +
-                "score=\$scoreStr"
+                "score=\$scoreStr " +
+                "readAhead=\$estimatedCacheSectors " +
+                "flushThreshold=\$estimatedFlushThreshold"
             )
         }
 
         return result
+    }
+
+    override fun probeCacheGeometry(
+        probeStartLba: Int,
+        maxLbaExclusive: Int,
+        clockMs: () -> Double,
+        readSectors: (lba: Int, count: Int) -> ByteArray?
+    ): CacheProbeResult {
+        if (probeStartLba >= maxLbaExclusive) {
+            return analyze(emptyList())
+        }
+
+        val initialStart = clockMs()
+        val initialPcm = readSectors(probeStartLba, 1)
+        val initialLatency = (clockMs() - initialStart).coerceAtLeast(0.0)
+        if (initialPcm == null) {
+            return analyze(emptyList())
+        }
+
+        val attempts = mutableListOf(
+            ReadAttempt(
+                startLba = probeStartLba,
+                endLba = probeStartLba + 1,
+                durationMs = initialLatency,
+                wasReread = false,
+                matchedPreviousAttempt = false,
+                mismatchRegions = emptyList(),
+                checksum = initialPcm.contentHashCode().toLong()
+            )
+        )
+
+        val rereadLatencies = mutableListOf<Double>()
+        var identicalRereads = 0
+        for (pass in 0 until 2) {
+            val t0 = clockMs()
+            val rereadPcm = readSectors(probeStartLba, 1)
+            val dt = (clockMs() - t0).coerceAtLeast(0.0)
+            if (rereadPcm != null) {
+                rereadLatencies.add(dt)
+                val identical = rereadPcm.contentEquals(initialPcm)
+                if (identical) identicalRereads++
+                attempts.add(
+                    ReadAttempt(
+                        startLba = probeStartLba,
+                        endLba = probeStartLba + 1,
+                        durationMs = dt,
+                        wasReread = true,
+                        matchedPreviousAttempt = identical,
+                        mismatchRegions = emptyList(),
+                        checksum = rereadPcm.contentHashCode().toLong()
+                    )
+                )
+            }
+        }
+
+        val avgReread = if (rereadLatencies.isNotEmpty()) rereadLatencies.average() else initialLatency
+        val latencyCollapse = initialLatency > 2.0 && avgReread < initialLatency * 0.35
+
+        var detectedReadAheadSectors = 0
+        var detectedFlushThreshold = 0
+
+        if (latencyCollapse) {
+            // Measure read-ahead boundary ahead of probeStartLba
+            for (offset in listOf(4, 16, 32, 64)) {
+                val targetLba = probeStartLba + offset
+                if (targetLba >= maxLbaExclusive) break
+                val t0 = clockMs()
+                val probePcm = readSectors(targetLba, 1)
+                val dt = (clockMs() - t0).coerceAtLeast(0.0)
+                if (probePcm != null && dt < initialLatency * 0.5) {
+                    detectedReadAheadSectors = offset
+                } else {
+                    break
+                }
+            }
+
+            // Measure minimum seek distance required to flush cached probeStartLba
+            for (seekDistance in listOf(32, 64, 128, 256)) {
+                val seekLba = probeStartLba + seekDistance
+                if (seekLba >= maxLbaExclusive) break
+                // Re-prime probeStartLba into cache before testing seekDistance
+                if (readSectors(probeStartLba, 1) == null) break
+                if (readSectors(seekLba, 1) == null) break
+                val t0 = clockMs()
+                val postSeekReread = readSectors(probeStartLba, 1)
+                val postSeekLatency = (clockMs() - t0).coerceAtLeast(0.0)
+                if (postSeekReread != null && postSeekLatency >= initialLatency * 0.6) {
+                    detectedFlushThreshold = seekDistance
+                    break
+                }
+                detectedFlushThreshold = seekDistance
+            }
+
+            if (detectedReadAheadSectors == 0) {
+                detectedReadAheadSectors = 16
+            }
+            if (detectedFlushThreshold == 0) {
+                detectedFlushThreshold = maxOf(detectedReadAheadSectors * 2, 64)
+            }
+        }
+
+        val base = analyze(attempts)
+        return if (latencyCollapse) {
+            base.copy(
+                readAheadCacheSectors = detectedReadAheadSectors,
+                cacheFlushThresholdSectors = detectedFlushThreshold
+            )
+        } else {
+            base.copy(
+                status = CacheStatus.CACHE_UNLIKELY,
+                suspicionScore = 0.0f,
+                readAheadCacheSectors = 0,
+                cacheFlushThresholdSectors = 0
+            )
+        }
     }
 }

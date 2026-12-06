@@ -97,6 +97,7 @@ class RipService : Service() {
         val info = DeviceStateManager.driveStatus.value.info
         val driveVendor = info?.vendor ?: ""
         val driveProduct = info?.model ?: ""
+        val driveFirmware = info?.firmware
 
         val previousStates = if (repository.ripStates.value.isNotEmpty()) repository.ripStates.value else null
 
@@ -111,7 +112,8 @@ class RipService : Service() {
             driveVendor = driveVendor,
             driveProduct = driveProduct,
             initialTracks = params.tracksToRip ?: params.toc.tracks.map { it.trackNumber },
-            previousStates = previousStates
+            previousStates = previousStates,
+            driveFirmware = driveFirmware
         )
         ripManager = manager
 
