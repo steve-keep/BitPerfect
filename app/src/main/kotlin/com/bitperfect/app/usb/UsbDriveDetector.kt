@@ -528,7 +528,12 @@ class UsbDriveDetector(
         UsbDebugLogger.log("claimInterface succeeded for ${device.vendorId}:${device.productId}")
 
         // Keep local references that will be assigned to class properties
-        val transportLocal = transportFactory?.invoke(connection) ?: DefaultUsbTransport(connection)
+        val transportLocal = transportFactory?.invoke(connection) ?: DefaultUsbTransport(
+            connection = connection,
+            interfaceNumber = massStorageInterface.id,
+            outEndpoint = outEndpoint,
+            inEndpoint = inEndpoint
+        )
 
         this.usbConnection = connection
         this.massStorageInterface = massStorageInterface
@@ -549,10 +554,7 @@ class UsbDriveDetector(
                 if (baseInfo != null) break
                 if (attempt < 5) {
                     AppLogger.w(TAG, "INQUIRY command failed on attempt $attempt, resetting BOT and retrying...")
-                    try {
-                        // USB Mass Storage Bulk-Only Mass Storage Reset (bRequest=0xFF)
-                        connection.controlTransfer(0x21, 0xFF, 0, massStorageInterface.id, null, 0, 1000)
-                    } catch (_: Exception) {}
+                    transportLocal.resetRecovery()
                     delay(500)
                 }
             }
@@ -848,8 +850,11 @@ class UsbDriveDetector(
         var transferred = transport.transferOut(outEndpoint, cbw, cbw.size, 15000)
         UsbDebugLogger.log("TUR tag=$tag cbwSent=$transferred")
         if (transferred < 0) {
-            AppLogger.e(TAG, "TUR: Failed to send CBW — transfer error")
-            return if (!isTargetDeviceStillAttached()) TurResult.CONNECTION_DEAD else TurResult.TRANSFER_ERROR
+            val haltCleared = transport.clearStallAfterTransferFailure(outEndpoint, isIn = false)
+            AppLogger.e(TAG, "TUR: Failed to send CBW — transfer error (haltCleared=$haltCleared)")
+            if (!isTargetDeviceStillAttached()) return TurResult.CONNECTION_DEAD
+            if (!haltCleared) transport.resetRecovery()
+            return TurResult.TRANSFER_ERROR
         }
 
         // No Data phase for TUR
@@ -857,10 +862,21 @@ class UsbDriveDetector(
         // Read CSW (Command Status Wrapper)
         val csw = ByteArray(13)
         transferred = transport.transferIn(inEndpoint, csw, csw.size, 15000)
+        if (transferred < 0) {
+            val haltCleared = transport.clearStallAfterTransferFailure(inEndpoint, isIn = true)
+            if (haltCleared) {
+                transferred = transport.transferIn(inEndpoint, csw, csw.size, 15000)
+                if (transferred < 0) {
+                    transport.clearStallAfterTransferFailure(inEndpoint, isIn = true)
+                }
+            }
+        }
         UsbDebugLogger.log("TUR tag=$tag cswRead=$transferred")
         if (transferred < 0) {
             AppLogger.e(TAG, "TUR: Failed to read CSW — transfer error")
-            return if (!isTargetDeviceStillAttached()) TurResult.CONNECTION_DEAD else TurResult.TRANSFER_ERROR
+            if (!isTargetDeviceStillAttached()) return TurResult.CONNECTION_DEAD
+            transport.resetRecovery()
+            return TurResult.TRANSFER_ERROR
         }
 
         // Validate CSW
@@ -868,10 +884,18 @@ class UsbDriveDetector(
         val cswSignature = cswBuffer.getInt(0)
         if (cswSignature != 0x53425355) {
             AppLogger.e(TAG, "TUR: Invalid CSW signature on tag $tag")
+            transport.resetRecovery()
+            executeRequestSense(transport, outEndpoint, inEndpoint, transport.nextTag())
             return TurResult.NOT_READY
         }
         val status = csw[12]
         UsbDebugLogger.log("TUR tag=$tag cswStatus=$status")
+        if (status == 0x02.toByte()) {
+            AppLogger.e(TAG, "TUR: CSW phase error (0x02) on tag $tag, executing BOT reset recovery")
+            transport.resetRecovery()
+            executeRequestSense(transport, outEndpoint, inEndpoint, transport.nextTag())
+            return TurResult.NOT_READY
+        }
         if (status != 0.toByte()) {
             AppLogger.d(TAG, "TUR: Drive not ready (status=$status) on tag $tag")
             val senseResult = executeRequestSense(transport, outEndpoint, inEndpoint, transport.nextTag())

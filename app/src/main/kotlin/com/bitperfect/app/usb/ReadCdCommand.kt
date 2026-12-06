@@ -10,7 +10,20 @@ class ReadCdCommand(
     private val outEndpoint: UsbEndpoint?,
     private val inEndpoint: UsbEndpoint?
 ) {
-    fun execute(lba: Int, sectorCount: Int = 1): ByteArray? {
+    sealed class ReadCdOutcome {
+        data class Success(val data: ByteArray) : ReadCdOutcome()
+        data class Failed(val needsBotReset: Boolean) : ReadCdOutcome()
+    }
+
+    private sealed class CswOutcome {
+        data class Valid(val status: Byte) : CswOutcome()
+        object NeedsReset : CswOutcome()
+    }
+
+    fun execute(lba: Int, sectorCount: Int = 1): ByteArray? =
+        (executeWithOutcome(lba, sectorCount) as? ReadCdOutcome.Success)?.data
+
+    fun executeWithOutcome(lba: Int, sectorCount: Int = 1): ReadCdOutcome {
         val tag = transport.nextTag()
         val transferLength = sectorCount * 2352
 
@@ -44,61 +57,107 @@ class ReadCdCommand(
         buffer.put(0)                // Subchannel: 0x00=none
         buffer.put(0)                // Reserved
 
-        // Send CBW
-        var transferred = transport.transferOut(outEndpoint, cbw, cbw.size, 15000)
-        if (transferred < 0) {
-            AppLogger.e(TAG, "Failed to send CBW for READ CD")
-            return null
+        // Phase 1: Send CBW (Bulk-Out)
+        val cbwTransferred = transport.transferOut(outEndpoint, cbw, cbw.size, 15000)
+        if (cbwTransferred < 0) {
+            AppLogger.e(TAG, "Failed to send CBW for READ CD ($cbwTransferred); clearing Bulk-Out halt")
+            val haltCleared = transport.clearStallAfterTransferFailure(outEndpoint, isIn = false)
+            return ReadCdOutcome.Failed(needsBotReset = !haltCleared)
         }
 
-        // Read Audio Data
+        // Phase 2: Read Audio Data (Bulk-In)
         val audioData = ByteArray(transferLength)
         val totalRead = transport.transferInFully(inEndpoint, audioData, transferLength, 15000)
 
+        if (totalRead < 0) {
+            AppLogger.e(TAG, "Data phase failed ($totalRead) for $sectorCount sectors; clearing Bulk-In halt")
+            val haltCleared = transport.clearStallAfterTransferFailure(inEndpoint, isIn = true)
+            if (!haltCleared) {
+                return ReadCdOutcome.Failed(needsBotReset = true)
+            }
+            // Attempt to drain CSW after clearing Bulk-In stall per BOT spec §6.7.2
+            val cswOutcome = readAndValidateCsw(tag)
+            val needsReset = when (cswOutcome) {
+                is CswOutcome.NeedsReset -> true
+                is CswOutcome.Valid -> cswOutcome.status == CSW_STATUS_SUCCESS
+            }
+            return ReadCdOutcome.Failed(needsBotReset = needsReset)
+        }
+
         val remainder = totalRead % 2352
-        if (totalRead <= 0 || remainder != 0) {
+        if (totalRead == 0 || remainder != 0) {
             AppLogger.e(TAG, "Bad read: totalRead=$totalRead for $sectorCount sectors")
-            return null
+            val cswOutcome = readAndValidateCsw(tag)
+            return ReadCdOutcome.Failed(needsBotReset = cswOutcome is CswOutcome.NeedsReset)
         }
 
-        // Read CSW (Command Status Wrapper)
-        val csw = ByteArray(13)
-        transferred = transport.transferIn(inEndpoint, csw, csw.size, 15000)
-        if (transferred < 0) {
-            AppLogger.e(TAG, "Failed to read CSW for READ CD")
-            return null
-        }
-
-        // Validate CSW
-        val cswBuffer = ByteBuffer.wrap(csw).order(ByteOrder.LITTLE_ENDIAN)
-        val cswSignature = cswBuffer.getInt(0)
-        if (cswSignature != CSW_SIGNATURE) {
-            AppLogger.e(TAG, "Invalid CSW signature for READ CD")
-            return null
-        }
-        val cswTag = cswBuffer.getInt(4)
-        if (cswTag != tag) {
-            AppLogger.e(TAG, "CSW tag mismatch: expected $tag, got $cswTag")
-            return null
-        }
-        val status = csw[12]
-        if (status != 0.toByte()) {
-            AppLogger.e(TAG, "CSW indicates command failure: status=$status")
-            return null
+        // Phase 3: Read and validate CSW (Bulk-In)
+        when (val cswOutcome = readAndValidateCsw(tag)) {
+            is CswOutcome.NeedsReset -> return ReadCdOutcome.Failed(needsBotReset = true)
+            is CswOutcome.Valid -> {
+                if (cswOutcome.status != CSW_STATUS_SUCCESS) {
+                    AppLogger.e(TAG, "CSW indicates command failure: status=${cswOutcome.status}")
+                    return ReadCdOutcome.Failed(needsBotReset = false)
+                }
+            }
         }
 
         val sectorsActuallyRead = totalRead / 2352
         if (sectorsActuallyRead < sectorCount) {
             AppLogger.e(TAG, "Short read: got $sectorsActuallyRead of $sectorCount sectors. Truncated CDDA reads are rejected.")
-            return null
+            return ReadCdOutcome.Failed(needsBotReset = false)
         }
 
-        return audioData
+        return ReadCdOutcome.Success(audioData)
+    }
+
+    private fun readAndValidateCsw(expectedTag: Int): CswOutcome {
+        val csw = ByteArray(13)
+        var transferred = transport.transferIn(inEndpoint, csw, csw.size, 15000)
+        if (transferred < 0) {
+            AppLogger.w(TAG, "CSW transfer stalled ($transferred); clearing Bulk-In halt and retrying CSW")
+            val haltCleared = transport.clearStallAfterTransferFailure(inEndpoint, isIn = true)
+            if (!haltCleared) {
+                return CswOutcome.NeedsReset
+            }
+            transferred = transport.transferIn(inEndpoint, csw, csw.size, 15000)
+            if (transferred < 0) {
+                transport.clearStallAfterTransferFailure(inEndpoint, isIn = true)
+                AppLogger.e(TAG, "Failed to read CSW for READ CD on retry ($transferred)")
+                return CswOutcome.NeedsReset
+            }
+        }
+        if (transferred < 13) {
+            AppLogger.e(TAG, "Short CSW for READ CD: $transferred bytes")
+            return CswOutcome.NeedsReset
+        }
+
+        val cswBuffer = ByteBuffer.wrap(csw).order(ByteOrder.LITTLE_ENDIAN)
+        val cswSignature = cswBuffer.getInt(0)
+        if (cswSignature != CSW_SIGNATURE) {
+            AppLogger.e(TAG, "Invalid CSW signature for READ CD: 0x${cswSignature.toString(16)}")
+            return CswOutcome.NeedsReset
+        }
+        val cswTag = cswBuffer.getInt(4)
+        if (cswTag != expectedTag) {
+            AppLogger.e(TAG, "CSW tag mismatch: expected $expectedTag, got $cswTag")
+            return CswOutcome.NeedsReset
+        }
+        val status = csw[12]
+        if (status == CSW_STATUS_PHASE_ERROR) {
+            AppLogger.e(TAG, "CSW indicates BOT Phase Error (0x02)")
+            return CswOutcome.NeedsReset
+        }
+
+        return CswOutcome.Valid(status)
     }
 
     companion object {
         private const val TAG = "ReadCdCommand"
         private const val CBW_SIGNATURE = 0x43425355 // "USBC"
         private const val CSW_SIGNATURE = 0x53425355 // "USBS"
+        internal const val CSW_STATUS_SUCCESS: Byte = 0x00
+        internal const val CSW_STATUS_FAILED: Byte = 0x01
+        internal const val CSW_STATUS_PHASE_ERROR: Byte = 0x02
     }
 }

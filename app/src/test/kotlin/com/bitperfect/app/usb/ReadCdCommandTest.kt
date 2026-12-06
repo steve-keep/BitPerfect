@@ -1,13 +1,17 @@
 package com.bitperfect.app.usb
 
 import android.hardware.usb.UsbEndpoint
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.mockito.ArgumentMatchers.any
 import org.mockito.ArgumentMatchers.anyInt
+import org.mockito.ArgumentMatchers.eq
 import org.mockito.Mockito.mock
+import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -28,10 +32,20 @@ class ReadCdCommandTest {
         readCdCommand = ReadCdCommand(transport, outEndpoint, inEndpoint)
     }
 
+    private fun eqEndpoint(ep: UsbEndpoint): UsbEndpoint {
+        eq(ep)
+        return ep
+    }
+
+    private fun anyBytes(): ByteArray {
+        any(ByteArray::class.java)
+        return ByteArray(0)
+    }
+
     private fun setupMockTransfer(cswTag: Int = 1000) {
         `when`(transport.bulkTransfer(
             any(UsbEndpoint::class.java) ?: inEndpoint,
-            any(ByteArray::class.java) ?: ByteArray(0),
+            anyBytes(),
             anyInt(),
             anyInt()
         )).thenAnswer { invocation ->
@@ -39,7 +53,7 @@ class ReadCdCommandTest {
         }
         `when`(transport.bulkTransferFully(
             any(UsbEndpoint::class.java) ?: inEndpoint,
-            any(ByteArray::class.java) ?: ByteArray(0),
+            anyBytes(),
             anyInt(),
             anyInt()
         )).thenAnswer { invocation ->
@@ -95,9 +109,217 @@ class ReadCdCommandTest {
     }
 
     @Test
-    fun `test mismatched tag returns null`() {
+    fun `test mismatched tag returns null and signals BOT reset`() {
         setupMockTransfer(cswTag = 999)
         val result = readCdCommand.execute(lba = 0, sectorCount = 1)
         assertNull(result)
+        val outcome = readCdCommand.executeWithOutcome(lba = 0, sectorCount = 1)
+        assertTrue(outcome is ReadCdCommand.ReadCdOutcome.Failed && outcome.needsBotReset)
+    }
+
+    @Test
+    fun `cbw out stall clears endpoint halt and avoids reset when clear succeeds`() {
+        `when`(
+            transport.bulkTransfer(
+                eqEndpoint(outEndpoint),
+                anyBytes(),
+                eq(31),
+                anyInt()
+            )
+        ).thenReturn(-1)
+        `when`(transport.clearStallAfterTransferFailure(outEndpoint, isIn = false)).thenReturn(true)
+
+        val outcome = readCdCommand.executeWithOutcome(lba = 0, sectorCount = 1)
+
+        verify(transport).clearStallAfterTransferFailure(outEndpoint, isIn = false)
+        assertTrue(outcome is ReadCdCommand.ReadCdOutcome.Failed && !outcome.needsBotReset)
+    }
+
+    @Test
+    fun `cbw out stall signals BOT reset when clear halt fails`() {
+        `when`(
+            transport.bulkTransfer(
+                eqEndpoint(outEndpoint),
+                anyBytes(),
+                eq(31),
+                anyInt()
+            )
+        ).thenReturn(-1)
+        `when`(transport.clearStallAfterTransferFailure(outEndpoint, isIn = false)).thenReturn(false)
+
+        val outcome = readCdCommand.executeWithOutcome(lba = 0, sectorCount = 1)
+
+        verify(transport).clearStallAfterTransferFailure(outEndpoint, isIn = false)
+        assertTrue(outcome is ReadCdCommand.ReadCdOutcome.Failed && outcome.needsBotReset)
+    }
+
+    @Test
+    fun `data in stall clears endpoint halt and drains CSW`() {
+        `when`(
+            transport.bulkTransfer(
+                eqEndpoint(outEndpoint),
+                anyBytes(),
+                eq(31),
+                anyInt()
+            )
+        ).thenReturn(31)
+        `when`(
+            transport.bulkTransferFully(
+                eqEndpoint(inEndpoint),
+                anyBytes(),
+                eq(2352),
+                anyInt()
+            )
+        ).thenReturn(-1)
+        `when`(transport.clearStallAfterTransferFailure(inEndpoint, isIn = true)).thenReturn(true)
+        `when`(
+            transport.bulkTransfer(
+                eqEndpoint(inEndpoint),
+                anyBytes(),
+                eq(13),
+                anyInt()
+            )
+        ).thenAnswer { invocation ->
+            val buf = invocation.arguments[1] as ByteArray
+            ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).apply {
+                putInt(0x53425355)
+                putInt(1000)
+                putInt(2352)
+                put(0x01.toByte())
+            }
+            13
+        }
+
+        val outcome = readCdCommand.executeWithOutcome(lba = 0, sectorCount = 1)
+
+        verify(transport).clearStallAfterTransferFailure(inEndpoint, isIn = true)
+        assertTrue(outcome is ReadCdCommand.ReadCdOutcome.Failed && !outcome.needsBotReset)
+    }
+
+    @Test
+    fun `csw in stall clears endpoint halt and recovers on CSW retry`() {
+        `when`(
+            transport.bulkTransfer(
+                eqEndpoint(outEndpoint),
+                anyBytes(),
+                eq(31),
+                anyInt()
+            )
+        ).thenReturn(31)
+        `when`(
+            transport.bulkTransferFully(
+                eqEndpoint(inEndpoint),
+                anyBytes(),
+                eq(2352),
+                anyInt()
+            )
+        ).thenAnswer { invocation ->
+            val buf = invocation.arguments[1] as ByteArray
+            buf.fill(0x2A, 0, 2352)
+            2352
+        }
+        var cswCalls = 0
+        `when`(
+            transport.bulkTransfer(
+                eqEndpoint(inEndpoint),
+                anyBytes(),
+                eq(13),
+                anyInt()
+            )
+        ).thenAnswer { invocation ->
+            cswCalls++
+            if (cswCalls == 1) {
+                -1
+            } else {
+                val buf = invocation.arguments[1] as ByteArray
+                ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    putInt(0x53425355)
+                    putInt(1000)
+                    putInt(0)
+                    put(0x00.toByte())
+                }
+                13
+            }
+        }
+        `when`(transport.clearStallAfterTransferFailure(inEndpoint, isIn = true)).thenReturn(true)
+
+        val outcome = readCdCommand.executeWithOutcome(lba = 0, sectorCount = 1)
+
+        verify(transport).clearStallAfterTransferFailure(inEndpoint, isIn = true)
+        assertTrue(outcome is ReadCdCommand.ReadCdOutcome.Success)
+    }
+
+    @Test
+    fun `csw phase error 0x02 signals BOT reset`() {
+        `when`(
+            transport.bulkTransfer(
+                any(UsbEndpoint::class.java) ?: inEndpoint,
+                anyBytes(),
+                anyInt(),
+                anyInt()
+            )
+        ).thenAnswer { invocation ->
+            val length = invocation.arguments[2] as Int
+            val buf = invocation.arguments[1] as ByteArray
+            if (length == 13) {
+                ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    putInt(0x53425355)
+                    putInt(1000)
+                    putInt(0)
+                    put(0x02.toByte())
+                }
+                13
+            } else {
+                length
+            }
+        }
+        `when`(
+            transport.bulkTransferFully(
+                any(UsbEndpoint::class.java) ?: inEndpoint,
+                anyBytes(),
+                anyInt(),
+                anyInt()
+            )
+        ).thenReturn(2352)
+
+        val outcome = readCdCommand.executeWithOutcome(lba = 0, sectorCount = 1)
+        assertTrue(outcome is ReadCdCommand.ReadCdOutcome.Failed && outcome.needsBotReset)
+    }
+
+    @Test
+    fun `csw invalid signature signals BOT reset`() {
+        `when`(
+            transport.bulkTransfer(
+                any(UsbEndpoint::class.java) ?: inEndpoint,
+                anyBytes(),
+                anyInt(),
+                anyInt()
+            )
+        ).thenAnswer { invocation ->
+            val length = invocation.arguments[2] as Int
+            val buf = invocation.arguments[1] as ByteArray
+            if (length == 13) {
+                ByteBuffer.wrap(buf).order(ByteOrder.LITTLE_ENDIAN).apply {
+                    putInt(0xDEADBEEF.toInt())
+                    putInt(1000)
+                    putInt(0)
+                    put(0x00.toByte())
+                }
+                13
+            } else {
+                length
+            }
+        }
+        `when`(
+            transport.bulkTransferFully(
+                any(UsbEndpoint::class.java) ?: inEndpoint,
+                anyBytes(),
+                anyInt(),
+                anyInt()
+            )
+        ).thenReturn(2352)
+
+        val outcome = readCdCommand.executeWithOutcome(lba = 0, sectorCount = 1)
+        assertTrue(outcome is ReadCdCommand.ReadCdOutcome.Failed && outcome.needsBotReset)
     }
 }

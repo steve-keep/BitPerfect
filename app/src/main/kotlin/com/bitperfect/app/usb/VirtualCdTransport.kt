@@ -83,17 +83,102 @@ class VirtualCdTransport(
     private var pendingCsw: ByteArray = ByteArray(0)
     private var jitterCounter: Int = 0
 
+    @Volatile
+    var emitUnitAttentionAfterReset: Boolean = true
+
+    @Volatile
+    var outEndpointHalted: Boolean = false
+        private set
+
+    @Volatile
+    var inEndpointHalted: Boolean = false
+        private set
+
+    @Volatile
+    var unitAttentionPending: Boolean = false
+        private set
+
+    @Volatile
+    var clearOutHaltCount: Int = 0
+        private set
+
+    @Volatile
+    var clearInHaltCount: Int = 0
+        private set
+
+    @Volatile
+    var resetRecoveryCount: Int = 0
+        private set
+
+    @Volatile
+    var turCommandCount: Int = 0
+        private set
+
+    @Volatile
+    var requestSenseCommandCount: Int = 0
+        private set
+
+    @Volatile
+    var readCdCommandCount: Int = 0
+        private set
+
+    private var pendingOutStalls: Int = 0
+    private var persistentOutStall: Boolean = false
+    private var pendingDataInStalls: Int = 0
+    private var persistentDataInStall: Boolean = false
+    private var dataInStallCswStatus: Byte = 0x01
+    private var pendingCswInStalls: Int = 0
+    private var persistentCswInStall: Boolean = false
+    private var pendingPhaseErrors: Int = 0
+    private var corruptNextCswTag: Int? = null
+    private var corruptNextCswSignature: Int? = null
+
+    fun injectBulkOutStall(count: Int = 1, persistent: Boolean = false) = synchronized(lock) {
+        pendingOutStalls = count
+        persistentOutStall = persistent
+    }
+
+    fun injectDataInStall(
+        count: Int = 1,
+        persistent: Boolean = false,
+        cswStatusAfterClear: Byte = 0x01
+    ) = synchronized(lock) {
+        pendingDataInStalls = count
+        persistentDataInStall = persistent
+        dataInStallCswStatus = cswStatusAfterClear
+    }
+
+    fun injectCswInStall(count: Int = 1, persistent: Boolean = false) = synchronized(lock) {
+        pendingCswInStalls = count
+        persistentCswInStall = persistent
+    }
+
+    fun injectCswPhaseError(count: Int = 1) = synchronized(lock) {
+        pendingPhaseErrors = count
+    }
+
+    fun injectCswTagMismatch(badTag: Int = -999) = synchronized(lock) {
+        corruptNextCswTag = badTag
+    }
+
+    fun injectCswSignatureMismatch(badSignature: Int = 0x12345678) = synchronized(lock) {
+        corruptNextCswSignature = badSignature
+    }
+
     fun loadDisc(newPreset: VirtualDiscPreset, withSpinUp: Boolean = true) {
         synchronized(lock) {
             preset = newPreset
             trayOpen = false
             spinUpPollsRemaining = if (withSpinUp) 2 else 0
+            unitAttentionPending = false
             lastSenseKey = 0
             lastAsc = 0
             lastAscq = 0
             pendingResponse = ByteArray(0)
             pendingOffset = 0
             pendingCsw = ByteArray(0)
+            outEndpointHalted = false
+            inEndpointHalted = false
         }
     }
 
@@ -105,6 +190,7 @@ class VirtualCdTransport(
         synchronized(lock) {
             trayOpen = true
             spinUpPollsRemaining = 0
+            unitAttentionPending = false
             lastSenseKey = 0x02
             lastAsc = 0x3A
             lastAscq = 0x02
@@ -112,6 +198,63 @@ class VirtualCdTransport(
     }
 
     override fun nextTag(): Int = tagCounter.getAndIncrement()
+
+    override fun clearEndpointHalt(endpoint: UsbEndpoint?): Boolean {
+        val isIn = endpoint == null ||
+            endpoint.direction == UsbConstants.USB_DIR_IN ||
+            (endpoint.address and UsbConstants.USB_ENDPOINT_DIR_MASK) == UsbConstants.USB_DIR_IN
+        return clearBulkHalt(isIn)
+    }
+
+    override fun clearStallAfterTransferFailure(endpoint: UsbEndpoint?, isIn: Boolean): Boolean =
+        clearBulkHalt(isIn)
+
+    private fun clearBulkHalt(isIn: Boolean): Boolean = synchronized(lock) {
+        if (isIn) {
+            clearInHaltCount++
+            if (persistentDataInStall || persistentCswInStall) {
+                false
+            } else {
+                inEndpointHalted = false
+                true
+            }
+        } else {
+            clearOutHaltCount++
+            if (persistentOutStall) {
+                false
+            } else {
+                outEndpointHalted = false
+                true
+            }
+        }
+    }
+
+    override fun resetRecovery(): Boolean {
+        synchronized(lock) {
+            resetRecoveryCount++
+            outEndpointHalted = false
+            inEndpointHalted = false
+            pendingOutStalls = 0
+            persistentOutStall = false
+            pendingDataInStalls = 0
+            persistentDataInStall = false
+            pendingCswInStalls = 0
+            persistentCswInStall = false
+            pendingPhaseErrors = 0
+            corruptNextCswTag = null
+            corruptNextCswSignature = null
+            pendingResponse = ByteArray(0)
+            pendingOffset = 0
+            pendingCsw = ByteArray(0)
+            if (emitUnitAttentionAfterReset) {
+                unitAttentionPending = true
+                lastSenseKey = 0x06
+                lastAsc = 0x29
+                lastAscq = 0x00
+            }
+        }
+        return true
+    }
 
     override fun bulkTransfer(endpoint: UsbEndpoint, buffer: ByteArray, length: Int, timeout: Int): Int {
         return if (endpoint.direction == UsbConstants.USB_DIR_OUT) {
@@ -139,6 +282,12 @@ class VirtualCdTransport(
         val opcode = buffer[15].toInt() and 0xFF
 
         synchronized(lock) {
+            if (outEndpointHalted || pendingOutStalls > 0) {
+                if (pendingOutStalls > 0) pendingOutStalls--
+                outEndpointHalted = true
+                return -1
+            }
+
             pendingOffset = 0
             when (opcode) {
                 0x12 -> { // INQUIRY
@@ -146,6 +295,7 @@ class VirtualCdTransport(
                     pendingCsw = buildCsw(tag, 0, 0x00)
                 }
                 0x00 -> { // TEST UNIT READY
+                    turCommandCount++
                     pendingResponse = ByteArray(0)
                     when {
                         trayOpen -> {
@@ -161,6 +311,12 @@ class VirtualCdTransport(
                             lastAscq = 0x01
                             pendingCsw = buildCsw(tag, 0, 0x01)
                         }
+                        unitAttentionPending -> {
+                            lastSenseKey = 0x06
+                            lastAsc = 0x29
+                            lastAscq = 0x00
+                            pendingCsw = buildCsw(tag, 0, 0x01)
+                        }
                         else -> {
                             lastSenseKey = 0x00
                             lastAsc = 0x00
@@ -170,6 +326,7 @@ class VirtualCdTransport(
                     }
                 }
                 0x03 -> { // REQUEST SENSE
+                    requestSenseCommandCount++
                     val sense = ByteArray(18)
                     sense[0] = 0x70.toByte()
                     sense[2] = (lastSenseKey and 0x0F).toByte()
@@ -178,9 +335,15 @@ class VirtualCdTransport(
                     sense[13] = (lastAscq and 0xFF).toByte()
                     pendingResponse = sense
                     pendingCsw = buildCsw(tag, 0, 0x00)
+                    if (unitAttentionPending) {
+                        unitAttentionPending = false
+                        lastSenseKey = 0x00
+                        lastAsc = 0x00
+                        lastAscq = 0x00
+                    }
                 }
                 0x43 -> { // READ TOC
-                    if (trayOpen || spinUpPollsRemaining > 0) {
+                    if (trayOpen || spinUpPollsRemaining > 0 || unitAttentionPending) {
                         pendingResponse = ByteArray(0)
                         pendingCsw = buildCsw(tag, expectedTransferLength, 0x01)
                     } else {
@@ -195,7 +358,8 @@ class VirtualCdTransport(
                     }
                 }
                 0xBE -> { // READ CD
-                    if (trayOpen || spinUpPollsRemaining > 0) {
+                    readCdCommandCount++
+                    if (trayOpen || spinUpPollsRemaining > 0 || unitAttentionPending) {
                         pendingResponse = ByteArray(0)
                         pendingCsw = buildCsw(tag, expectedTransferLength, 0x01)
                     } else {
@@ -254,6 +418,17 @@ class VirtualCdTransport(
     override fun bulkTransferFullyVirtual(buffer: ByteArray, maxLength: Int, timeout: Int): Int {
         if (maxLength <= 0 || maxLength > buffer.size) return -1
         synchronized(lock) {
+            if (inEndpointHalted) return -1
+            if (pendingOffset < pendingResponse.size && pendingDataInStalls > 0) {
+                pendingDataInStalls--
+                inEndpointHalted = true
+                pendingResponse = ByteArray(0)
+                pendingOffset = 0
+                if (pendingCsw.size >= 13) {
+                    pendingCsw[12] = dataInStallCswStatus
+                }
+                return -1
+            }
             val available = pendingResponse.size - pendingOffset
             if (available <= 0) return 0
             val toCopy = minOf(maxLength, available)
@@ -269,13 +444,29 @@ class VirtualCdTransport(
     override fun bulkTransferIn(buffer: ByteArray, offset: Int, length: Int, timeout: Int): Int {
         if (length <= 0 || offset + length > buffer.size) return -1
         synchronized(lock) {
+            if (inEndpointHalted) return -1
             return if (pendingOffset < pendingResponse.size) {
+                if (pendingDataInStalls > 0) {
+                    pendingDataInStalls--
+                    inEndpointHalted = true
+                    pendingResponse = ByteArray(0)
+                    pendingOffset = 0
+                    if (pendingCsw.size >= 13) {
+                        pendingCsw[12] = dataInStallCswStatus
+                    }
+                    return -1
+                }
                 val available = pendingResponse.size - pendingOffset
                 val toCopy = minOf(length, available)
                 System.arraycopy(pendingResponse, pendingOffset, buffer, offset, toCopy)
                 pendingOffset += toCopy
                 toCopy
             } else if (pendingCsw.isNotEmpty()) {
+                if (pendingCswInStalls > 0) {
+                    pendingCswInStalls--
+                    inEndpointHalted = true
+                    return -1
+                }
                 val toCopy = minOf(length, pendingCsw.size)
                 System.arraycopy(pendingCsw, 0, buffer, offset, toCopy)
                 pendingCsw = ByteArray(0)
@@ -287,12 +478,22 @@ class VirtualCdTransport(
     }
 
     private fun buildCsw(tag: Int, residue: Int, status: Byte): ByteArray {
+        val effectiveSignature = corruptNextCswSignature ?: CSW_SIGNATURE
+        corruptNextCswSignature = null
+        val effectiveTag = corruptNextCswTag ?: tag
+        corruptNextCswTag = null
+        val effectiveStatus = if (pendingPhaseErrors > 0) {
+            pendingPhaseErrors--
+            0x02.toByte()
+        } else {
+            status
+        }
         val csw = ByteArray(13)
         ByteBuffer.wrap(csw).order(ByteOrder.LITTLE_ENDIAN).apply {
-            putInt(CSW_SIGNATURE)
-            putInt(tag)
+            putInt(effectiveSignature)
+            putInt(effectiveTag)
             putInt(residue)
-            put(status)
+            put(effectiveStatus)
         }
         return csw
     }

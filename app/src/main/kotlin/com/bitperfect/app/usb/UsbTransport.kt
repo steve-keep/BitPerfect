@@ -9,6 +9,27 @@ interface UsbTransport {
 
     fun nextTag(): Int
 
+    /**
+     * Issues a standard USB CLEAR_FEATURE(ENDPOINT_HALT) control transfer on [endpoint].
+     * Returns `true` if the halt was cleared successfully, or `false` if clearing failed.
+     */
+    fun clearEndpointHalt(endpoint: UsbEndpoint?): Boolean = true
+
+    /**
+     * Clears a stalled bulk endpoint following a negative bulk transfer result.
+     * Implementations that clear synchronously inside [bulkTransfer] return that recorded status
+     * without issuing a duplicate control transfer.
+     */
+    fun clearStallAfterTransferFailure(endpoint: UsbEndpoint?, isIn: Boolean): Boolean =
+        clearEndpointHalt(endpoint)
+
+    /**
+     * Executes the USB Mass Storage Class Bulk-Only Reset sequence (class request 0x21/0xFF,
+     * followed by CLEAR_FEATURE(ENDPOINT_HALT) on Bulk-In and Bulk-Out endpoints).
+     * Returns `true` if the reset sequence succeeded.
+     */
+    fun resetRecovery(): Boolean = true
+
     fun bulkTransferFully(endpoint: UsbEndpoint, buffer: ByteArray, maxLength: Int, timeout: Int): Int {
         var totalRead = 0
         while (totalRead < maxLength) {

@@ -14,6 +14,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -240,6 +241,28 @@ class VirtualCdTransportTest {
         assertFalse(DeviceStateManager.virtualDriveState.value.enabled)
         assertEquals(null, DeviceStateManager.getTransport())
         assertTrue(DeviceStateManager.driveStatus.value is DriveStatus.NoDrive)
+    }
+
+    @Test
+    fun resetRecoveryArmsUnitAttentionClearedByRequestSense() {
+        val transport = VirtualCdTransport(VirtualDiscPreset.QUICK_TEST_DISC)
+        val readCmd = ReadCdCommand(transport, null, null)
+
+        assertNotNull(readCmd.execute(lba = 150, sectorCount = 1))
+
+        assertTrue(transport.resetRecovery())
+        assertTrue(transport.unitAttentionPending)
+        assertEquals(1, transport.resetRecoveryCount)
+
+        // READ CD must fail with UNIT ATTENTION until REQUEST SENSE consumes it
+        assertNull(readCmd.execute(lba = 150, sectorCount = 1))
+
+        assertEquals(0x01.toByte(), sendTur(transport))
+        assertEquals(Triple(0x06, 0x29, 0x00), requestSense(transport))
+        assertFalse(transport.unitAttentionPending)
+
+        assertEquals(0x00.toByte(), sendTur(transport))
+        assertNotNull(readCmd.execute(lba = 150, sectorCount = 1))
     }
 
     private fun sendTur(transport: VirtualEndpointlessTransport): Byte {
