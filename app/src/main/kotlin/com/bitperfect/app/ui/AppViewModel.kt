@@ -1,6 +1,5 @@
 package com.bitperfect.app.ui
 
-import com.bitperfect.core.UsbDacDebugLogger
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -34,7 +33,6 @@ import android.content.Intent
 
 import com.bitperfect.app.usb.DeviceStateManager
 import com.bitperfect.app.usb.DriveStatus
-import com.bitperfect.plugin.usbdac.UsbDacState
 import com.bitperfect.app.usb.RipManager
 import com.bitperfect.app.usb.RipStatus
 import com.bitperfect.app.usb.TrackRipState
@@ -168,34 +166,8 @@ open class AppViewModel(
     val activeDevice: StateFlow<OutputDevice> = outputRepository.activeDevice
     val availableDevices: StateFlow<List<OutputDevice>> = outputRepository.availableDevices
 
-    val isDiscovering: StateFlow<Boolean> = outputRepository.isDiscovering
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
-
     private val _showOutputSheet = MutableStateFlow(false)
     val showOutputSheet: StateFlow<Boolean> = _showOutputSheet.asStateFlow()
-
-    private val _usbDacVolume = MutableStateFlow(0.10f)
-    val usbDacVolume: StateFlow<Float> = _usbDacVolume.asStateFlow()
-
-    fun setUsbDacVolume(volume: Float) {
-        val clamped = volume.coerceIn(0f, 1f)
-        _usbDacVolume.value = clamped
-        UsbDacDebugLogger.log("AppViewModel.setUsbDacVolume: $clamped")
-        playerRepository.setUsbDacVolume(clamped)
-    }
-
-    fun adjustUsbDacVolume(delta: Float) = setUsbDacVolume(_usbDacVolume.value + delta)
-
-    val wiimVolume: StateFlow<Int> = playerRepository.deviceVolume
-
-    fun setWiimVolume(volume: Int) {
-        playerRepository.setVolume(volume)
-    }
-
-    fun adjustWiimVolume(delta: Int) {
-        val current = playerRepository.deviceVolume.value
-        setWiimVolume((current + delta).coerceIn(0, 100))
-    }
 
     fun openOutputDeviceSheet() {
         outputRepository.refreshDevices()
@@ -216,7 +188,6 @@ open class AppViewModel(
 
 
     open val driveStatus: StateFlow<DriveStatus> = DeviceStateManager.driveStatus
-    val dacState: StateFlow<UsbDacState> = DeviceStateManager.dacState
 
     data class TagsViewState(val filePath: String, val tags: List<Pair<String, String>>)
 
@@ -367,8 +338,7 @@ open class AppViewModel(
 
     init {
         viewModelScope.launch(ioDispatcher) {
-            combine(currentTrack, activeDevice) { track, device -> track to device }.collectLatest { (track, device) ->
-                if (device is OutputDevice.UsbDac) { _trackFormatInfo.value = "BIT-PERFECT · 44.1 kHz · 16-bit"; return@collectLatest }
+            currentTrack.collectLatest { track ->
                 if (track == null || track.dataPath == null) {
                     _trackFormatInfo.value = null
                     return@collectLatest

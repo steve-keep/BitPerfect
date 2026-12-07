@@ -8,7 +8,10 @@ import com.bitperfect.core.output.TrackInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
 import org.junit.Assert.assertEquals
 import org.junit.Before
 import org.junit.Test
@@ -179,9 +182,24 @@ class OutputRepositoryTest {
     }
 
     @Test
-    fun `setVolume executes without crashing`() = runTest {
-        val outputRepository = createOutputRepository(backgroundScope)
-        outputRepository.setVolume(50)
-        // SetVolume is stubbed, so just verifying it runs cleanly
+    fun `switchTo updates activeDevice cleanly`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        kotlinx.coroutines.Dispatchers.setMain(dispatcher)
+        try {
+            val outputRepository = createOutputRepository(backgroundScope)
+            val bluetoothDevice = com.bitperfect.core.output.OutputDevice.Bluetooth(
+                address = "00:11:22:33:44:55",
+                name = "Studio Headphones",
+                batteryPercent = null
+            )
+
+            outputRepository.switchTo(bluetoothDevice, emptyList(), 0)
+            assertEquals(bluetoothDevice, outputRepository.activeDevice.value)
+
+            outputRepository.switchTo(com.bitperfect.core.output.OutputDevice.ThisPhone, emptyList(), 0)
+            assertEquals(com.bitperfect.core.output.OutputDevice.ThisPhone, outputRepository.activeDevice.value)
+        } finally {
+            kotlinx.coroutines.Dispatchers.resetMain()
+        }
     }
 }

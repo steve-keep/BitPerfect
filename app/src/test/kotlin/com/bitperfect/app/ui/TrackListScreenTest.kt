@@ -5,6 +5,7 @@ package com.bitperfect.app.ui
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.performScrollTo
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -196,12 +197,16 @@ class TrackListScreenTest {
             }
 
             composeTestRule.waitForIdle()
-            composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("header_rip_status_text")).assertExists()
+            composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("header_rip_status_text"))
+                .assertExists()
+                .performScrollTo()
             composeTestRule.onNodeWithText("Analysing drive cache geometry…").assertIsDisplayed()
 
             ripRepository.updateRipStatusMessage("Ripping track 1 of 1: Courage (42%)")
             composeTestRule.waitForIdle()
-            composeTestRule.onNodeWithText("Ripping track 1 of 1: Courage (42%)").assertIsDisplayed()
+            composeTestRule.onNodeWithText("Ripping track 1 of 1: Courage (42%)")
+                .performScrollTo()
+                .assertIsDisplayed()
         } finally {
             ripRepository.setIsRipping(false)
             ripRepository.clearResults()

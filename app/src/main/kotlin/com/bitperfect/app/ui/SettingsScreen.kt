@@ -84,7 +84,8 @@ fun SettingsScreen(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(MaterialTheme.colorScheme.background)
+            .testTag("settings_list"),
         verticalArrangement = Arrangement.spacedBy(1.dp) // Minimal spacing for the "slabs" feel
     ) {
         item {

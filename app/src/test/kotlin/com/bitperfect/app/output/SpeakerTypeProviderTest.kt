@@ -106,9 +106,7 @@ class SpeakerTypeProviderTest {
         assertEquals(SpeakerType.ANDROID_AUTO, provider.getCurrentType())
 
         carConnectionTypeLiveData.value = CarConnection.CONNECTION_TYPE_NOT_CONNECTED
-        val mockUsbDevice = mockk<android.hardware.usb.UsbDevice>()
-        every { mockUsbDevice.deviceId } returns 1
-        activeDeviceFlow.value = OutputDevice.UsbDac(mockUsbDevice, mockk(), "Test DAC")
+        activeDeviceFlow.value = OutputDevice.ThisPhone
         advanceUntilIdle()
 
         assertEquals(SpeakerType.OTHER, provider.getCurrentType())

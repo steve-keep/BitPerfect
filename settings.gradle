@@ -1,2 +1,2 @@
-include ':app', ':core', ':plugin-usb-dac', ':plugin-wiim'
+include ':app', ':core'
 rootProject.name = "BitPerfect"

@@ -1,15 +1,11 @@
 package com.bitperfect.app.player
 
-import com.bitperfect.core.UsbDacDebugLogger
 import android.content.ComponentName
 import android.content.ContentUris
 import android.content.Context
-import com.bitperfect.core.WiimDebugLogger
-import androidx.media3.common.C
 import android.provider.MediaStore
 import androidx.media3.common.MediaItem
 import java.util.UUID
-import com.bitperfect.app.BitPerfectApplication
 import android.os.Bundle
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -48,16 +44,6 @@ open class PlayerRepository(
     fun interface MediaControllerFactory {
         fun build(context: Context, token: SessionToken): ListenableFuture<MediaController>
     }
-
-    fun setVolume(volume: Int) {
-        controller?.setDeviceVolume(volume, C.VOLUME_FLAG_SHOW_UI)
-    }
-
-    fun setUsbDacVolume(volume: Float) {
-        UsbDacDebugLogger.log("PlayerRepository.setUsbDacVolume: writing $volume to flow")
-        (context.applicationContext as BitPerfectApplication).usbDacVolumeFlow.value = volume
-    }
-
 
     private class DefaultMediaControllerFactory : MediaControllerFactory {
         override fun build(context: Context, token: SessionToken): ListenableFuture<MediaController> {
@@ -103,9 +89,6 @@ open class PlayerRepository(
     private val _positionMs = MutableStateFlow(0L)
     open val positionMs: StateFlow<Long> = _positionMs.asStateFlow()
 
-    private val _deviceVolume = MutableStateFlow(50)
-    val deviceVolume: StateFlow<Int> = _deviceVolume.asStateFlow()
-
     private val _syncedLyrics = MutableStateFlow<String?>(null)
     open val syncedLyrics: StateFlow<String?> = _syncedLyrics.asStateFlow()
 
@@ -116,22 +99,13 @@ open class PlayerRepository(
     open val currentIndex: StateFlow<Int> = _currentIndex.asStateFlow()
 
     private val listener = object : Player.Listener {
-        override fun onDeviceVolumeChanged(volume: Int, muted: Boolean) {
-            _deviceVolume.value = volume
-        }
-
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-        WiimDebugLogger.log("onIsPlayingChanged: param=$isPlaying, controller.isPlaying=${controller?.isPlaying}")
             _isPlaying.value = controller?.isPlaying ?: false
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            // null transition means the session player was swapped (e.g. switching to WiiM).
-            // Ignore it — overrideMetadataFromHandoff has already set correct metadata.
-            // Applying null here would wipe the display for up to several seconds.
             if (mediaItem == null) return
 
-            WiimDebugLogger.log("onMediaItemTransition: mediaId=${mediaItem.mediaId}, title=${mediaItem.mediaMetadata.title}")
             _currentMediaId.value = mediaItem.mediaId
             _currentTrackTitle.value = mediaItem.mediaMetadata.title?.toString()
             _currentTrackArtist.value = mediaItem.mediaMetadata.artist?.toString()
@@ -222,30 +196,6 @@ open class PlayerRepository(
     }
 
     private var pendingPlayPause = false
-
-    /**
-     * Directly sets metadata StateFlows from a known handoff state.
-     * Called by PlaybackService after switching session.player to a plugin
-     * player (e.g. WiimCastPlayer), where Media3 fires onMediaItemTransition(null)
-     * before the new player's queue is populated.
-     */
-    fun overrideMetadataFromHandoff(
-        mediaId: String?,
-        trackTitle: String?,
-        artist: String?,
-        albumTitle: String?,
-        albumArtUri: android.net.Uri?,
-        isPlaying: Boolean
-    ) {
-        WiimDebugLogger.log("overrideMetadataFromHandoff: mediaId=$mediaId, title=$trackTitle, isPlaying=$isPlaying")
-        _currentMediaId.value = mediaId
-        _currentTrackTitle.value = trackTitle
-        _currentTrackArtist.value = artist
-        _currentAlbumTitle.value = albumTitle
-        _currentAlbumArtUri.value = albumArtUri
-        _isPlaying.value = isPlaying
-    }
-
 
     open suspend fun connect() {
         try {

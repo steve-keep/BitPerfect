@@ -1,8 +1,6 @@
 package com.bitperfect.app
 
 import android.app.Application
-import com.bitperfect.core.WiimDebugLogger
-import com.bitperfect.core.UsbDacDebugLogger
 import org.jaudiotagger.tag.TagOptionSingleton
 import com.bitperfect.app.usb.DeviceStateManager
 import coil.ImageLoader
@@ -16,13 +14,9 @@ import java.util.concurrent.TimeUnit
 import com.bitperfect.app.output.OutputRepository
 import com.bitperfect.app.output.SpeakerTypeProvider
 import com.bitperfect.app.player.PlayerRepository
-import com.bitperfect.core.output.OutputPluginRegistry
-import com.bitperfect.plugin.usbdac.UsbDacOutputPlugin
-import com.bitperfect.plugin.wiim.WiimOutputPlugin
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
 
 class BitPerfectApplication : Application(), ImageLoaderFactory {
     lateinit var playerRepository: PlayerRepository
@@ -34,16 +28,8 @@ class BitPerfectApplication : Application(), ImageLoaderFactory {
     lateinit var speakerTypeProvider: SpeakerTypeProvider
         private set
 
-    val outputPluginRegistry = OutputPluginRegistry()
-
-    val usbDacVolumeFlow = MutableStateFlow(0.10f)
-
     override fun onCreate() {
-        WiimDebugLogger.init(this)
-        UsbDacDebugLogger.init(this)
         super.onCreate()
-        outputPluginRegistry.register(UsbDacOutputPlugin(this, usbDacVolumeFlow))
-        outputPluginRegistry.register(WiimOutputPlugin(this))
         val crashHandler = CrashHandler(this)
         Thread.setDefaultUncaughtExceptionHandler(crashHandler)
 

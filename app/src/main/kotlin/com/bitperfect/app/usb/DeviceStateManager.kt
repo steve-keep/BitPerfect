@@ -5,8 +5,6 @@ import android.hardware.usb.UsbEndpoint
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import com.bitperfect.plugin.usbdac.UsbDacState
-import com.bitperfect.plugin.usbdac.UsbAudioDacDetector
 
 data class VirtualDriveState(
     val enabled: Boolean = false,
@@ -16,12 +14,8 @@ data class VirtualDriveState(
 
 object DeviceStateManager {
     private var usbDriveDetector: UsbDriveDetector? = null
-    private var usbAudioDacDetector: UsbAudioDacDetector? = null
 
     lateinit var driveStatus: StateFlow<DriveStatus>
-        private set
-
-    lateinit var dacState: StateFlow<UsbDacState>
         private set
 
     private val _virtualDriveState = MutableStateFlow(VirtualDriveState())
@@ -32,10 +26,6 @@ object DeviceStateManager {
             val detector = UsbDriveDetector(context.applicationContext)
             usbDriveDetector = detector
             driveStatus = detector.driveStatus
-
-            val dacDetector = UsbAudioDacDetector(context.applicationContext)
-            usbAudioDacDetector = dacDetector
-            dacState = dacDetector.state
         }
     }
 

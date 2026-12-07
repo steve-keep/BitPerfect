@@ -224,7 +224,6 @@ class MainActivity : ComponentActivity() {
             )
 
             val driveStatus by appViewModel.driveStatus.collectAsState()
-            val dacState by appViewModel.dacState.collectAsState()
             val unknownOffsetDrive by appViewModel.unknownOffsetDrive.collectAsStateWithLifecycle()
             val showUnknownOffsetDialog by appViewModel.showUnknownOffsetDialog.collectAsStateWithLifecycle()
             val isRipping by appViewModel.isRipping.collectAsStateWithLifecycle()
@@ -235,7 +234,6 @@ class MainActivity : ComponentActivity() {
             val availableDevices by appViewModel.availableDevices.collectAsState()
             val showOutputSheet by appViewModel.showOutputSheet.collectAsState()
             val isExternalOutput = activeDevice !is OutputDevice.ThisPhone
-            val hasExternalVolume = activeDevice is OutputDevice.Upnp || activeDevice is OutputDevice.UsbDac
 
             LaunchedEffect(driveStatus) {
                 if (driveStatus !is DriveStatus.NoDrive && driveStatus !is DriveStatus.NotOptical) {
@@ -645,8 +643,6 @@ class MainActivity : ComponentActivity() {
                                 currentTrackArtist = currentTrackArtist,
                                 currentAlbumArtUri = currentAlbumArtUri,
                                 enabled = isControllerReady,
-                                isBitPerfect = activeDevice is OutputDevice.UsbDac,
-
                                 isExternalOutput = isExternalOutput,
                                 onPlayPause = { appViewModel.togglePlayPause() },
                                 onOutputDeviceClick = { openOutputSheetWithPermissionCheck() },
@@ -694,18 +690,9 @@ class MainActivity : ComponentActivity() {
                         containerColor = androidx.compose.ui.graphics.Color(0xFF121212),
                         dragHandle = null
                     ) {
-                        val isDiscovering by appViewModel.isDiscovering.collectAsState()
-                        val wiimVolume by appViewModel.wiimVolume.collectAsState()
-                        val usbDacVolume by appViewModel.usbDacVolume.collectAsState()
                         OutputDeviceSheet(
                             devices = availableDevices,
                             activeDevice = activeDevice,
-                            dacState = dacState,
-                            isDiscovering = isDiscovering,
-                            wiimVolume = wiimVolume,
-                            onWiimVolumeChanged = { appViewModel.setWiimVolume(it) },
-                            usbDacVolume = usbDacVolume,
-                            onUsbDacVolumeChanged = { appViewModel.setUsbDacVolume(it) },
                             onDeviceSelected = { appViewModel.selectOutputDevice(it) }
                         )
                     }

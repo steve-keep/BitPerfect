@@ -382,7 +382,7 @@ class PersistentDriveCharacterizationRipManagerTest {
 
         // Check rip log to confirm fast-path stayed disabled during paranoia retry (1 revocation, 0 fast-path chunks)
         // and streamingReads were not double-counted.
-        val logFile = File(tempOutputRoot, "bitperfect-rip-log.txt")
+        val logFile = File(File(File(tempOutputRoot, "Artist"), "Album"), "bitperfect-rip-log.txt")
         assertTrue("Expected forensic rip log to be written", logFile.exists())
         val logText = logFile.readText()
         assertTrue("Expected exactly 1 revocation in paranoia retry log:\n$logText", logText.contains("Revocations: 1"))

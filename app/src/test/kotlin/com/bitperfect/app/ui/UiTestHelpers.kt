@@ -13,7 +13,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 fun fakeOutputRepository(context: Context, playerRepository: PlayerRepository): OutputRepository {
     val activeDeviceFlow = MutableStateFlow<OutputDevice>(OutputDevice.ThisPhone)
     val availableDevicesFlow = MutableStateFlow<List<OutputDevice>>(listOf(OutputDevice.ThisPhone))
-    val isDiscoveringFlow = MutableStateFlow(false)
     @Suppress("UNNECESSARY_SAFE_CALL", "USELESS_ELVIS")
     val isPlayingFlow: kotlinx.coroutines.flow.StateFlow<Boolean> =
         playerRepository.isPlaying ?: MutableStateFlow(false)
@@ -21,7 +20,6 @@ fun fakeOutputRepository(context: Context, playerRepository: PlayerRepository): 
     return mockk<OutputRepository>(relaxed = true) {
         every { activeDevice } returns activeDeviceFlow
         every { availableDevices } returns availableDevicesFlow
-        every { isDiscovering } returns isDiscoveringFlow
         every { isPlaying } returns isPlayingFlow
         coEvery { takeOverAndPlay(any(), any()) } coAnswers {
             val tracks = firstArg<List<TrackInfo>>()

@@ -7,7 +7,6 @@ import com.bitperfect.core.output.OutputDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.content.Context
-import android.util.Log
 import com.bitperfect.core.output.TrackInfo
 import com.bitperfect.app.player.PlayerRepository
 import kotlinx.coroutines.CoroutineScope
@@ -16,7 +15,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -27,10 +25,7 @@ import kotlinx.coroutines.sync.withLock
 import android.content.BroadcastReceiver
 import android.content.Intent
 import android.content.IntentFilter
-import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothA2dp
-import com.bitperfect.app.usb.DeviceStateManager
-import com.bitperfect.app.BitPerfectApplication
 
 open class OutputRepository(
     private val context: Context,
@@ -57,9 +52,7 @@ open class OutputRepository(
     open val isPlaying: StateFlow<Boolean> = playerRepository.isPlaying
         .stateIn(scope, SharingStarted.Eagerly, false)
 
-    open val isDiscovering: StateFlow<Boolean> = MutableStateFlow(false).asStateFlow()
-
-    private val switchMutex = kotlinx.coroutines.sync.Mutex()
+    private val switchMutex = Mutex()
         private val bluetoothReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED) {
@@ -77,27 +70,7 @@ open class OutputRepository(
             bluetoothReceiver,
             IntentFilter(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
         )
-
-
-
-        scope.launch {
-            val registry = (context.applicationContext as BitPerfectApplication).outputPluginRegistry
-            registry.availableDevices.collect { pluginDevices ->
-                val current = _availableDevices.value
-            .filter { it is OutputDevice.ThisPhone || it is OutputDevice.Bluetooth }
-                    .toMutableList()
-                current.addAll(pluginDevices)
-                _availableDevices.value = current
-
-                val active = _activeDevice.value
-                if (active is OutputDevice.UsbDac && pluginDevices.none { it is OutputDevice.UsbDac }) {
-                    Log.w("OutputRepository", "USB DAC disconnected while active — falling back to ThisPhone")
-                    switchTo(OutputDevice.ThisPhone, emptyList(), 0)
-                }
-            }
-        }
-
-            }
+    }
 
     // Add a cleanup method to stop discovery when app closes
     fun release() {
@@ -150,36 +123,14 @@ open class OutputRepository(
         playerRepository.removeMediaItem(index)
     }
 
-    open suspend fun setVolume(volume: Int) {
-        // Stubbed for Phase 3a
-    }
-
-    // --- Device switching ---
-
     /**
-     * Switch active output to [target]. Captures current position from the active
-     * controller before tearing it down, then hands off queue + position to the new one.
-     *
-     * @param currentTracks    The current play queue (from AppViewModel state).
-     * @param currentIndex     The currently playing index in that queue.
+     * Switch active output to [target]. Standard ExoPlayer handles routing
+     * across phone speaker, wired headphones, and Bluetooth automatically.
      */
     fun switchTo(target: OutputDevice, currentTracks: List<TrackInfo>, currentIndex: Int) {
         scope.launch(Dispatchers.Main) {
             switchMutex.withLock {
                 _activeDevice.value = target
-
-                when (target) {
-                    is OutputDevice.ThisPhone,
-                    is OutputDevice.UsbDac,
-                    is OutputDevice.Bluetooth -> {
-                        val positionMs = playerRepository.positionMs.value
-                        playerRepository.playTrack(currentTracks, currentIndex)
-                        if (positionMs > 0) playerRepository.seekTo(positionMs)
-                    }
-                    is OutputDevice.Upnp -> {
-                        // Handled by PlaybackService via WiimOutputPlugin
-                    }
-                }
             }
         }
     }
@@ -196,9 +147,6 @@ open class OutputRepository(
             val devices = mutableListOf<OutputDevice>(OutputDevice.ThisPhone)
             val btDevices = fetchConnectedA2dpDevices()
             devices.addAll(btDevices)
-            // Add plugin devices
-            val registry = (context.applicationContext as BitPerfectApplication).outputPluginRegistry
-            devices.addAll(registry.availableDevices.value)
 
             _availableDevices.value = devices
 

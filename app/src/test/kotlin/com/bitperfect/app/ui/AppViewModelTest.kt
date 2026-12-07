@@ -716,8 +716,7 @@ class AppViewModelTest {
 
     @Test
     fun testPlaybackDelegates() = runTest(testScheduler) {
-        // AppViewModel delegates play/pause/seek to OutputRepository now.
-        // For skip actions, it delegates to OutputRepository if device is UPnP, otherwise PlayerRepository.
+        // AppViewModel delegates playback actions to OutputRepository -> PlayerRepository.
 
         val tracks = listOf(TrackInfo(id = 1L, title = "Test", artist = "", albumTitle = "", durationMs = 1000L, trackNumber = 1, filePath = null, dataPath = null, albumId = -1L))
 
@@ -738,7 +737,7 @@ class AppViewModelTest {
         // Because of Coroutines in OutputRepository, we'd need advanceUntilIdle()
         // but skipping full verification here as it's tested elsewhere.
 
-        // Test skip delegation for non-UPnP device
+        // Test skip delegation
         viewModel.skipNext()
         advanceUntilIdle()
         verify(mockRepository).skipNext()

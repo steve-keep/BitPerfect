@@ -281,8 +281,16 @@ class DefaultForensicRipLogger : ForensicRipLogger {
 
         try {
             outputDirectory.findFile("bitperfect-rip-log.txt")?.delete()
+            outputDirectory.findFile("bitperfect-rip-log.txt.txt")?.delete()
 
-            val destFile = outputDirectory.createFile("text/plain", "bitperfect-rip-log.txt")
+            val displayName = if (outputDirectory.uri?.scheme == "file" &&
+                android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType("text/plain") == "txt"
+            ) {
+                "bitperfect-rip-log"
+            } else {
+                "bitperfect-rip-log.txt"
+            }
+            val destFile = outputDirectory.createFile("text/plain", displayName)
             if (destFile != null) {
                 context.contentResolver.openOutputStream(destFile.uri)?.use { out ->
                     OutputStreamWriter(out, StandardCharsets.UTF_8).use { writer ->

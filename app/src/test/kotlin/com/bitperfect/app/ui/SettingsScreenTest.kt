@@ -7,6 +7,10 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTextInput
 import org.junit.Rule
@@ -135,14 +139,17 @@ class SettingsScreenTest {
             )
         }
 
-        val toggle = composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("virtual_drive_toggle"))
-        toggle.performScrollTo()
+        composeTestRule.onNodeWithTag("settings_list")
+            .performScrollToNode(hasTestTag("virtual_drive_toggle"))
+        val toggle = composeTestRule.onNode(hasTestTag("virtual_drive_toggle"))
         toggle.assertIsDisplayed()
         toggle.performClick()
         composeTestRule.waitForIdle()
 
         org.junit.Assert.assertTrue(com.bitperfect.app.usb.DeviceStateManager.virtualDriveState.value.enabled)
-        composeTestRule.onNodeWithText("SIMULATION MODE ACTIVE").performScrollTo().assertIsDisplayed()
+        composeTestRule.onNodeWithTag("settings_list")
+            .performScrollToNode(hasText("SIMULATION MODE ACTIVE"))
+        composeTestRule.onNodeWithText("SIMULATION MODE ACTIVE").assertIsDisplayed()
 
         // Clean up so other tests don't retain virtual drive state
         com.bitperfect.app.usb.DeviceStateManager.setVirtualDriveEnabled(false)
