@@ -60,4 +60,6 @@
     <string name="share_playback_log_title">Share Playback Log</string>
     <string name="share_playback_log_subtitle">Export Wi-Fi &amp; audio output diagnostics (%1$d entries)</string>
     <string name="share_playback_log_button">Share Playback Log</string>
+    <string name="cd_statistics">Statistics</string>
+    <string name="cd_settings">Settings</string>
 </resources>

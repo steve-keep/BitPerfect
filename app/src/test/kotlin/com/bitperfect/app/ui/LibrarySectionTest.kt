@@ -21,6 +21,7 @@ import org.robolectric.annotation.Config
 import com.bitperfect.app.library.ArtistInfo
 import com.bitperfect.app.library.AlbumInfo
 import org.robolectric.shadows.ShadowLooper
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.test.runTest
 
 @RunWith(RobolectricTestRunner::class)
@@ -256,5 +257,41 @@ class LibrarySectionTest {
         } finally {
             composeTestRule.mainClock.autoAdvance = true
         }
+    }
+
+    @Test
+    fun verifyHeaderContentAndTopPaddingSupport() = runTest {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val settingsManager = com.bitperfect.core.utils.SettingsManager(application)
+        settingsManager.outputFolderUri = null
+
+        val fakeFactory = object : com.bitperfect.app.player.PlayerRepository.MediaControllerFactory {
+            override fun build(context: android.content.Context, token: androidx.media3.session.SessionToken) =
+                com.google.common.util.concurrent.Futures.immediateFuture(
+                    org.mockito.Mockito.mock(androidx.media3.session.MediaController::class.java)
+                )
+        }
+        val playerRepo = com.bitperfect.app.player.PlayerRepository(application, fakeFactory)
+        val viewModel = AppViewModel(
+            application = application,
+            playerRepository = playerRepo,
+            outputRepository = fakeOutputRepository(application, playerRepo),
+            ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+            enablePreviewSampleLibrary = true
+        )
+
+        composeTestRule.setContent {
+            LibrarySection(
+                viewModel = viewModel,
+                topContentPadding = 64.dp,
+                headerContent = {
+                    androidx.compose.material3.Text("Custom Drive Header")
+                }
+            )
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Custom Drive Header").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Search artists or albums").assertIsDisplayed()
     }
 }

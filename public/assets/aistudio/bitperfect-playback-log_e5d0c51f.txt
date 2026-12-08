@@ -1,0 +1,293 @@
+# BitPerfect Playback Diagnostic Log
+Generated: 2026-12-09 07:34:28 GMT+11:00
+App Version: 1.0.780 (492242)
+Device: Google Pixel 11 (Android 17, API 37)
+Wi-Fi IPv4: 192.168.4.51
+
+## Active Output
+- Selected: Upnp(id=FF98F9EDE3195E0A1A3FB970, name='Living Room', model=AmlogicA113, ip=192.168.4.32, linkPlay=true, baseUrl=https://192.168.4.32:443, avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1, renderingControl=http://192.168.4.32:49152/upnp/control/rendercontrol1)
+- Volume: 24%
+- Wired headset connected: false
+- USB DAC state: Absent
+- Wi-Fi SSDP discovery active: false
+
+## Discovered Outputs (3)
+- [0] ThisPhone(id=this_phone)
+- [1] Upnp(id=FF98F2F778FDB7536B1E1834, name='Patio', model=AmlogicA113, ip=192.168.4.27, linkPlay=true, baseUrl=https://192.168.4.27:443, avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1, renderingControl=http://192.168.4.27:49152/upnp/control/rendercontrol1)
+* [2] Upnp(id=FF98F9EDE3195E0A1A3FB970, name='Living Room', model=AmlogicA113, ip=192.168.4.32, linkPlay=true, baseUrl=https://192.168.4.32:443, avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1, renderingControl=http://192.168.4.32:49152/upnp/control/rendercontrol1)
+
+## Playback & Queue
+- isPlaying: false
+- positionMs: 5103
+- queueIndex: 2 / 13
+- currentTrack: id=33007 #3 'Flesh and Bone' by 'Alien Ant Farm' (268400ms)
+- trackPaths: dataPath=/storage/emulated/0/Discs/Alien Ant Farm/ANThology/03 - Flesh and Bone.flac filePath=/storage/emulated/0/Discs/Alien Ant Farm/ANThology/03 - Flesh and Bone.flac albumId=1310115347129237810
+
+## Runtime Logs
+07:18:01.891 D/DriveOffsetRepository: Loaded 4885 offsets from cache
+07:18:01.893 D/DriveOffsetRepository: Fetching offsets from network...
+07:18:02.752 D/DriveOffsetRepository: Successfully fetched and cached 4885 offsets
+07:19:18.067 I/OutputRepository: takeOverAndPlay device='This phone' controller=false tracks=13 startIndex=0
+07:19:19.478 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:19:19.480 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:19:19.604 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:19:19.644 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:19:19.863 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:19:19.865 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:19:19.898 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:19:20.107 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:19:27.626 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:19:27.627 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:19:27.798 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:19:27.838 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:19:28.053 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:19:28.057 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:19:28.086 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:19:28.291 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:19:35.812 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:19:35.815 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:19:35.884 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:19:35.909 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:19:36.057 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:19:36.061 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:19:36.095 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:19:36.252 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:19:44.773 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:19:44.774 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:19:44.901 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:19:44.927 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:19:45.136 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:19:45.137 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:19:45.163 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:19:45.385 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:19:48.396 W/UpnpManager: SSDP discovery pass failed: StandaloneCoroutine was cancelled
+07:19:51.507 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:19:51.508 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:19:51.652 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:19:51.681 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:19:51.899 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:19:51.904 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:19:51.941 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:19:52.138 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:19:55.149 W/UpnpManager: SSDP discovery pass failed: StandaloneCoroutine was cancelled
+07:22:16.119 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:22:16.120 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:22:16.136 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:22:16.166 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:22:16.314 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:22:16.319 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:22:16.353 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:22:16.499 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:22:17.209 I/OutputRepository: switchToAndAwait: 'This phone' -> 'Living Room' (id=FF98F9EDE3195E0A1A3FB970) tracks=13 index=0
+07:22:17.221 D/OutputRepository: Captured hand-off snapshot: tracks=13 idx=0 pos=141231ms playing=true
+07:22:17.224 D/WiimOutputController: Resolved Wi-Fi IP via ConnectivityManager: 192.168.4.51
+07:22:17.231 I/WiimOutputController: takeOver target='Living Room' ip=192.168.4.32 linkPlay=true avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1 host=192.168.4.51:45187 tracks=13 startIndex=0 startMs=141231 playWhenReady=true
+07:22:17.240 I/WiimOutputController: Loading track index=0 id=33004 title='Courage' url=http://192.168.4.51:45187/track/33004.flac
+07:22:18.064 I/FlacHttpServer: HTTP <- /192.168.4.32:33090 GET /art/1310115347129237810.jpg Range=- UA=-
+07:22:18.076 D/WiimOutputController: SetNextAVTransportURI idx=1 ('Movies') -> ok=true
+07:22:18.111 I/WiimOutputController: AVTransport playback armed successfully for 'Courage' (play=true)
+07:22:18.237 D/WiimOutputController: LinkPlay command 'setPlayerCmd:loopmode:0' -> HTTP 200 body=OK
+07:22:18.239 I/OutputRepository: switchToAndAwait Upnp 'Living Room' -> connected=true
+07:22:18.282 D/WiimOutputController: Poll 'Living Room' status=load curpos=0 vol=39
+07:22:18.503 I/FlacHttpServer: HTTP <- /192.168.4.32:33096 GET /track/33004.flac Range=bytes=0- UA=Lavf/58.76.100
+07:22:18.508 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:22:19.359 D/WiimOutputController: Poll 'Living Room' status=play curpos=-557 vol=39
+07:22:20.512 W/UpnpManager: SSDP discovery pass failed: StandaloneCoroutine was cancelled
+07:22:21.721 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 0-30408262/30408263 sent=30408263
+07:22:23.602 D/WiimOutputController: LinkPlay command 'setPlayerCmd:vol:34' -> HTTP 200 body=OK
+07:22:24.110 D/WiimOutputController: LinkPlay command 'setPlayerCmd:vol:29' -> HTTP 200 body=OK
+07:22:24.746 D/WiimOutputController: LinkPlay command 'setPlayerCmd:vol:24' -> HTTP 200 body=OK
+07:22:29.693 I/WiimOutputController: Loading track index=1 id=33006 title='Movies' url=http://192.168.4.51:45187/track/33006.flac
+07:22:29.740 D/WiimOutputController: SetNextAVTransportURI idx=2 ('Flesh and Bone') -> ok=true
+07:22:29.757 I/WiimOutputController: AVTransport playback armed successfully for 'Movies' (play=true)
+07:22:30.593 I/FlacHttpServer: HTTP <- /192.168.4.32:45948 GET /track/33006.flac Range=bytes=0- UA=Lavf/58.76.100
+07:22:30.599 D/FlacHttpServer: Serving track id=33006 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/02 - Movies.flac, len=26567296)
+07:22:30.861 D/WiimOutputController: Poll 'Living Room' status=play curpos=45 vol=24
+07:22:33.369 I/FlacHttpServer: HTTP -> 206 02 - Movies.flac bytes 0-26567295/26567296 sent=26567296
+07:22:35.835 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:22:35.836 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:22:36.007 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:22:36.037 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:22:36.210 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:22:36.211 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:22:36.243 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:22:36.452 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:22:37.240 I/OutputRepository: switchToAndAwait: 'Living Room' -> 'This phone' (id=this_phone) tracks=13 index=1
+07:22:37.240 D/OutputRepository: Captured hand-off snapshot: tracks=13 idx=1 pos=4529ms playing=true
+07:22:37.242 I/WiimOutputController: Releasing controller for 'Living Room'
+07:22:39.463 W/UpnpManager: SSDP discovery pass failed: StandaloneCoroutine was cancelled
+07:22:39.575 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:22:39.575 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:22:39.691 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:22:39.709 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:22:39.932 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:22:39.936 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:22:39.957 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:22:40.122 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:22:40.755 I/OutputRepository: switchToAndAwait: 'This phone' -> 'Living Room' (id=FF98F9EDE3195E0A1A3FB970) tracks=13 index=1
+07:22:40.757 D/OutputRepository: Captured hand-off snapshot: tracks=13 idx=1 pos=7561ms playing=true
+07:22:40.760 D/WiimOutputController: Resolved Wi-Fi IP via ConnectivityManager: 192.168.4.51
+07:22:40.761 I/WiimOutputController: takeOver target='Living Room' ip=192.168.4.32 linkPlay=true avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1 host=192.168.4.51:37123 tracks=13 startIndex=1 startMs=7561 playWhenReady=true
+07:22:40.764 I/WiimOutputController: Loading track index=1 id=33006 title='Movies' url=http://192.168.4.51:37123/track/33006.flac
+07:22:40.802 D/WiimOutputController: SetNextAVTransportURI idx=2 ('Flesh and Bone') -> ok=true
+07:22:40.804 I/FlacHttpServer: HTTP <- /192.168.4.32:56788 GET /art/1310115347129237810.jpg Range=- UA=-
+07:22:40.832 I/WiimOutputController: AVTransport playback armed successfully for 'Movies' (play=true)
+07:22:40.885 D/WiimOutputController: LinkPlay command 'setPlayerCmd:loopmode:0' -> HTTP 200 body=OK
+07:22:40.886 I/OutputRepository: switchToAndAwait Upnp 'Living Room' -> connected=true
+07:22:40.939 D/WiimOutputController: Poll 'Living Room' status=load curpos=5590 vol=24
+07:22:41.077 I/FlacHttpServer: HTTP <- /192.168.4.32:48960 GET /track/33006.flac Range=bytes=0- UA=Lavf/58.76.100
+07:22:41.080 D/FlacHttpServer: Serving track id=33006 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/02 - Movies.flac, len=26567296)
+07:22:42.080 D/WiimOutputController: Poll 'Living Room' status=play curpos=-227 vol=24
+07:22:43.132 W/UpnpManager: SSDP discovery pass failed: StandaloneCoroutine was cancelled
+07:22:43.824 I/FlacHttpServer: HTTP -> 206 02 - Movies.flac bytes 0-26567295/26567296 sent=26567296
+07:23:04.557 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:23:04.557 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:23:04.676 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:23:04.702 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:23:04.877 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:23:04.878 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:23:04.915 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:23:05.070 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:23:11.825 D/WiimOutputController: Poll 'Living Room' status=pause curpos=29221 vol=24
+07:23:12.928 D/WiimOutputController: Poll 'Living Room' status=play curpos=29408 vol=24
+07:23:24.285 I/OutputRepository: takeOverAndPlay device='Living Room' controller=true tracks=10 startIndex=0
+07:23:24.301 D/WiimOutputController: Resolved Wi-Fi IP via ConnectivityManager: 192.168.4.51
+07:23:24.301 I/WiimOutputController: takeOver target='Living Room' ip=192.168.4.32 linkPlay=true avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1 host=192.168.4.51:33895 tracks=10 startIndex=0 startMs=0 playWhenReady=true
+07:23:24.302 I/WiimOutputController: Loading track index=0 id=23503 title='Rose Pink Cadillac' url=http://192.168.4.51:33895/track/23503.flac
+07:23:24.352 D/WiimOutputController: SetNextAVTransportURI idx=1 ('Kids Fallin' in Love') -> ok=true
+07:23:24.353 I/FlacHttpServer: HTTP <- /192.168.4.32:33338 GET /art/2101565415473217375.jpg Range=- UA=-
+07:23:24.363 I/WiimOutputController: AVTransport playback armed successfully for 'Rose Pink Cadillac' (play=true)
+07:23:24.413 D/WiimOutputController: LinkPlay command 'setPlayerCmd:loopmode:0' -> HTTP 200 body=OK
+07:23:24.415 I/OutputRepository: takeOverAndPlay remote takeOver ok=true
+07:23:25.068 D/WiimOutputController: Poll 'Living Room' status=load curpos=40845 vol=24
+07:23:25.149 I/FlacHttpServer: HTTP <- /192.168.4.32:33346 GET /track/23503.flac Range=bytes=0- UA=Lavf/58.76.100
+07:23:25.154 D/FlacHttpServer: Serving track id=23503 via File(/storage/emulated/0/Discs/Dope Lemon/Rose Pink Cadillac/01 - Rose Pink Cadillac.flac, len=35617054)
+07:23:26.133 D/WiimOutputController: Poll 'Living Room' status=play curpos=-170 vol=24
+07:23:29.180 I/FlacHttpServer: HTTP -> 206 01 - Rose Pink Cadillac.flac bytes 0-35617053/35617054 sent=35617054
+07:23:41.063 I/OutputRepository: takeOverAndPlay device='Living Room' controller=true tracks=13 startIndex=0
+07:23:41.090 D/WiimOutputController: Resolved Wi-Fi IP via ConnectivityManager: 192.168.4.51
+07:23:41.091 I/WiimOutputController: takeOver target='Living Room' ip=192.168.4.32 linkPlay=true avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1 host=192.168.4.51:33767 tracks=13 startIndex=0 startMs=0 playWhenReady=true
+07:23:41.094 I/WiimOutputController: Loading track index=0 id=33004 title='Courage' url=http://192.168.4.51:33767/track/33004.flac
+07:23:41.254 I/FlacHttpServer: HTTP <- /192.168.4.32:37850 GET /art/1310115347129237810.jpg Range=- UA=-
+07:23:41.259 D/WiimOutputController: SetNextAVTransportURI idx=1 ('Movies') -> ok=true
+07:23:41.273 I/WiimOutputController: AVTransport playback armed successfully for 'Courage' (play=true)
+07:23:41.431 D/WiimOutputController: LinkPlay command 'setPlayerCmd:loopmode:0' -> HTTP 200 body=OK
+07:23:41.434 I/OutputRepository: takeOverAndPlay remote takeOver ok=true
+07:23:41.450 D/WiimOutputController: Poll 'Living Room' status=load curpos=14971 vol=24
+07:23:42.117 I/FlacHttpServer: HTTP <- /192.168.4.32:37858 GET /track/33004.flac Range=bytes=0- UA=Lavf/58.76.100
+07:23:42.119 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:23:42.525 D/WiimOutputController: Poll 'Living Room' status=play curpos=99 vol=24
+07:23:45.355 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 0-30408262/30408263 sent=30408263
+07:23:57.668 D/WiimOutputController: Poll 'Living Room' status=pause curpos=14021 vol=24
+07:33:45.720 D/WiimOutputController: Poll 'Living Room' status=play curpos=14021 vol=24
+07:33:46.337 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:33:46.338 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:33:46.419 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:33:46.441 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:33:46.558 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:33:46.559 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:33:46.584 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:33:46.810 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:33:49.471 I/FlacHttpServer: HTTP <- /192.168.4.32:36894 GET /track/33004.flac Range=bytes=0- UA=Lavf/58.76.100
+07:33:49.481 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:49.635 I/FlacHttpServer: HTTP <- /192.168.4.32:36902 GET /track/33004.flac Range=bytes=417019- UA=Lavf/58.76.100
+07:33:49.645 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:49.728 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:49.765 I/FlacHttpServer: HTTP <- /192.168.4.32:36908 GET /track/33004.flac Range=bytes=30407238- UA=Lavf/58.76.100
+07:33:49.773 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:49.788 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 30407238-30408262/30408263 sent=1025
+07:33:49.796 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:49.815 I/FlacHttpServer: HTTP <- /192.168.4.32:36914 GET /track/33004.flac Range=bytes=30405190- UA=Lavf/58.76.100
+07:33:49.824 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:49.835 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 30405190-30408262/30408263 sent=3073
+07:33:49.861 I/FlacHttpServer: HTTP <- /192.168.4.32:36920 GET /track/33004.flac Range=bytes=30401094- UA=Lavf/58.76.100
+07:33:49.868 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:49.880 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 30401094-30408262/30408263 sent=7169
+07:33:49.915 I/FlacHttpServer: HTTP <- /192.168.4.32:36924 GET /track/33004.flac Range=bytes=30402494- UA=Lavf/58.76.100
+07:33:49.924 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:49.937 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 30402494-30408262/30408263 sent=5769
+07:33:49.962 I/FlacHttpServer: HTTP <- /192.168.4.32:36928 GET /track/33004.flac Range=bytes=9962646- UA=Lavf/58.76.100
+07:33:49.969 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:50.055 I/FlacHttpServer: HTTP <- /192.168.4.32:36942 GET /track/33004.flac Range=bytes=9954208- UA=Lavf/58.76.100
+07:33:50.062 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:50.085 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:50.160 I/FlacHttpServer: HTTP <- /192.168.4.32:36956 GET /track/33004.flac Range=bytes=9956169- UA=Lavf/58.76.100
+07:33:50.169 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:50.192 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:50.256 I/FlacHttpServer: HTTP <- /192.168.4.32:36966 GET /track/33004.flac Range=bytes=9956168- UA=Lavf/58.76.100
+07:33:50.265 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:50.285 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:50.827 W/UpnpManager: SSDP discovery pass failed: StandaloneCoroutine was cancelled
+07:33:52.187 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 9956168-30408262/30408263 sent=20452095
+07:33:54.485 I/FlacHttpServer: HTTP <- /192.168.4.32:49458 GET /track/33004.flac Range=bytes=0- UA=Lavf/58.76.100
+07:33:54.487 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:54.665 I/FlacHttpServer: HTTP <- /192.168.4.32:49474 GET /track/33004.flac Range=bytes=417019- UA=Lavf/58.76.100
+07:33:54.672 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:54.693 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:54.741 I/FlacHttpServer: HTTP <- /192.168.4.32:49486 GET /track/33004.flac Range=bytes=30407238- UA=Lavf/58.76.100
+07:33:54.746 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:54.759 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 30407238-30408262/30408263 sent=1025
+07:33:54.771 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:54.785 I/FlacHttpServer: HTTP <- /192.168.4.32:49494 GET /track/33004.flac Range=bytes=30405190- UA=Lavf/58.76.100
+07:33:54.792 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:54.804 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 30405190-30408262/30408263 sent=3073
+07:33:54.830 I/FlacHttpServer: HTTP <- /192.168.4.32:49510 GET /track/33004.flac Range=bytes=30401094- UA=Lavf/58.76.100
+07:33:54.835 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:54.844 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 30401094-30408262/30408263 sent=7169
+07:33:54.866 I/FlacHttpServer: HTTP <- /192.168.4.32:49518 GET /track/33004.flac Range=bytes=30401854- UA=Lavf/58.76.100
+07:33:54.872 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:54.882 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 30401854-30408262/30408263 sent=6409
+07:33:54.908 I/FlacHttpServer: HTTP <- /192.168.4.32:49526 GET /track/33004.flac Range=bytes=18938385- UA=Lavf/58.76.100
+07:33:54.914 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:55.008 I/FlacHttpServer: HTTP <- /192.168.4.32:49538 GET /track/33004.flac Range=bytes=19041172- UA=Lavf/58.76.100
+07:33:55.012 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:55.027 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:55.100 I/FlacHttpServer: HTTP <- /192.168.4.32:49554 GET /track/33004.flac Range=bytes=19036503- UA=Lavf/58.76.100
+07:33:55.106 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:55.121 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:55.180 I/FlacHttpServer: HTTP <- /192.168.4.32:49566 GET /track/33004.flac Range=bytes=18988621- UA=Lavf/58.76.100
+07:33:55.187 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:55.222 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:55.283 I/FlacHttpServer: HTTP <- /192.168.4.32:49568 GET /track/33004.flac Range=bytes=19031739- UA=Lavf/58.76.100
+07:33:55.288 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:55.368 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:55.437 I/FlacHttpServer: HTTP <- /192.168.4.32:49578 GET /track/33004.flac Range=bytes=19036220- UA=Lavf/58.76.100
+07:33:55.442 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:55.465 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:55.566 I/FlacHttpServer: HTTP <- /192.168.4.32:49586 GET /track/33004.flac Range=bytes=19036219- UA=Lavf/58.76.100
+07:33:55.569 D/FlacHttpServer: Serving track id=33004 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/01 - Courage.flac, len=30408263)
+07:33:55.614 D/FlacHttpServer: Client disconnected while streaming 01 - Courage.flac: Connection reset
+07:33:56.467 I/FlacHttpServer: HTTP -> 206 01 - Courage.flac bytes 19036219-30408262/30408263 sent=11372044
+07:33:59.001 I/WiimOutputController: Loading track index=1 id=33006 title='Movies' url=http://192.168.4.51:33767/track/33006.flac
+07:33:59.033 D/WiimOutputController: SetNextAVTransportURI idx=2 ('Flesh and Bone') -> ok=true
+07:33:59.045 I/WiimOutputController: AVTransport playback armed successfully for 'Movies' (play=true)
+07:33:59.790 I/FlacHttpServer: HTTP <- /192.168.4.32:49598 GET /track/33006.flac Range=bytes=0- UA=Lavf/58.76.100
+07:33:59.793 D/FlacHttpServer: Serving track id=33006 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/02 - Movies.flac, len=26567296)
+07:33:59.904 D/WiimOutputController: Poll 'Living Room' status=load curpos=132642 vol=24
+07:34:00.975 D/WiimOutputController: Poll 'Living Room' status=play curpos=-23 vol=24
+07:34:02.595 I/FlacHttpServer: HTTP -> 206 02 - Movies.flac bytes 0-26567295/26567296 sent=26567296
+07:34:06.107 I/WiimOutputController: Loading track index=2 id=33007 title='Flesh and Bone' url=http://192.168.4.51:33767/track/33007.flac
+07:34:06.155 D/WiimOutputController: SetNextAVTransportURI idx=3 ('Whisper') -> ok=true
+07:34:06.170 I/WiimOutputController: AVTransport playback armed successfully for 'Flesh and Bone' (play=true)
+07:34:06.435 D/WiimOutputController: Poll 'Living Room' status=load curpos=5211 vol=24
+07:34:06.985 I/FlacHttpServer: HTTP <- /192.168.4.32:56384 GET /track/33007.flac Range=bytes=0- UA=Lavf/58.76.100
+07:34:06.989 D/FlacHttpServer: Serving track id=33007 via File(/storage/emulated/0/Discs/Alien Ant Farm/ANThology/03 - Flesh and Bone.flac, len=36835437)
+07:34:07.495 D/WiimOutputController: Poll 'Living Room' status=play curpos=-705 vol=24
+07:34:11.002 I/FlacHttpServer: HTTP -> 206 03 - Flesh and Bone.flac bytes 0-36835436/36835437 sent=36835437
+07:34:14.001 D/WiimOutputController: Poll 'Living Room' status=pause curpos=5103 vol=24
+07:34:16.011 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:34:16.012 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:34:16.109 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:34:16.132 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:34:16.249 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:34:16.251 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:34:16.285 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:34:16.518 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:34:24.036 D/UpnpManager: SSDP M-SEARCH bound to interface wlan0
+07:34:24.037 D/UpnpManager: Sent SSDP M-SEARCH to 239.255.255.250:1900
+07:34:24.109 D/UpnpManager: SSDP response from 192.168.4.27, LOCATION=http://192.168.4.27:49152/description.xml
+07:34:24.146 D/UpnpManager: Parsed UPnP XML for 192.168.4.27: avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:34:24.306 I/UpnpManager: Discovered speaker: 'Patio' ip=192.168.4.27 linkPlay=true base=https://192.168.4.27:443 avTransport=http://192.168.4.27:49152/upnp/control/rendertransport1
+07:34:24.310 D/UpnpManager: SSDP response from 192.168.4.32, LOCATION=http://192.168.4.32:49152/description.xml
+07:34:24.342 D/UpnpManager: Parsed UPnP XML for 192.168.4.32: avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1
+07:34:24.464 I/UpnpManager: Discovered speaker: 'Living Room' ip=192.168.4.32 linkPlay=true base=https://192.168.4.32:443 avTransport=http://192.168.4.32:49152/upnp/control/rendertransport1

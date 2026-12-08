@@ -399,88 +399,54 @@ class MainActivity : ComponentActivity() {
                                 ""
                             }
 
-                            Scaffold(
-                                modifier = Modifier.fillMaxSize(),
-                                contentWindowInsets = ScaffoldDefaults.contentWindowInsets.exclude(WindowInsets.navigationBars),
-                                topBar = {
-                                    CenterAlignedTopAppBar(
-                                        title = {
-                                            Text(
-                                                text = statusText,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
-                                                modifier = androidx.compose.ui.Modifier.semantics { testTag = "status_label" },
-                                                maxLines = 1,
-                                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                                            )
-                                        },
-                                        navigationIcon = {
-                                            Surface(
-                                                color = Color(0xFF191C20),
-                                                shape = MaterialTheme.shapes.small,
-                                                modifier = Modifier.padding(start = 16.dp).size(32.dp)
-                                            ) {
-                                                Image(
-                                                    painter = painterResource(id = R.drawable.app_logo),
-                                                    contentDescription = null,
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .clickable(
-                                                            interactionSource = remember { MutableInteractionSource() },
-                                                            indication = null,
-                                                            onClick = { navController.navigate(AppRoutes.About) }
-                                                        )
-                                                )
+                            val topBarContentPadding = WindowInsets.systemBars
+                                .only(WindowInsetsSides.Top)
+                                .asPaddingValues()
+                                .calculateTopPadding() + 64.dp
+
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                LibrarySection(
+                                    viewModel = appViewModel,
+                                    modifier = Modifier.fillMaxSize(),
+                                    topContentPadding = topBarContentPadding,
+                                    headerContent = {
+                                        DeviceList(
+                                            viewModel = appViewModel,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                                            bannerState = bannerState,
+                                            unknownOffsetDrive = unknownOffsetDrive,
+                                            onEnterOffsetClick = {
+                                                appViewModel.openUnknownOffsetDialog()
+                                            },
+                                            onCalibrateOffsetClick = {
+                                                navController.navigate(AppRoutes.Calibration)
+                                            },
+                                            onNavigateToTrackList = {
+                                                navController.navigate(AppRoutes.TrackList)
+                                            },
+                                            onViewCd = {
+                                                navController.navigate(AppRoutes.TrackList)
                                             }
-                                        },
-                                        actions = {
-                                            IconButton(onClick = { navController.navigate(AppRoutes.Settings) }) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Settings,
-                                                    contentDescription = "Settings"
-                                                )
-                                            }
-                                        },
-                                        colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                                            containerColor = MaterialTheme.colorScheme.surface,
-                                            titleContentColor = MaterialTheme.colorScheme.onSurface,
-                                            navigationIconContentColor = MaterialTheme.colorScheme.onSurface
                                         )
-                                    )
-                                }
-                            ) { scaffoldPadding ->
-                                Column(modifier = Modifier.fillMaxSize().padding(scaffoldPadding)) {
-                                    DeviceList(
-                                        viewModel = appViewModel,
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
-                                        bannerState = bannerState,
-                                        unknownOffsetDrive = unknownOffsetDrive,
-                                        onEnterOffsetClick = {
-                                            appViewModel.openUnknownOffsetDialog()
-                                        },
-                                        onCalibrateOffsetClick = {
-                                            navController.navigate(AppRoutes.Calibration)
-                                        },
-                                        onNavigateToTrackList = {
-                                            navController.navigate(AppRoutes.TrackList)
-                                        },
-                                        onViewCd = {
-                                            navController.navigate(AppRoutes.TrackList)
-                                        }
-                                    )
-                                    LibrarySection(
-                                        viewModel = appViewModel,
-                                        modifier = Modifier.fillMaxWidth().weight(1f),
-                                        onAlbumClick = { album ->
-                                            appViewModel.selectAlbum(album.id, album.title)
-                                            navController.navigate(AppRoutes.TrackList)
-                                        },
-                                        onArtistClick = { artistName ->
-                                            appViewModel.selectArtist(artistName)
-                                            navController.navigate(AppRoutes.Artist)
-                                        }
-                                    )
-                                }
+                                    },
+                                    onAlbumClick = { album ->
+                                        appViewModel.selectAlbum(album.id, album.title)
+                                        navController.navigate(AppRoutes.TrackList)
+                                    },
+                                    onArtistClick = { artistName ->
+                                        appViewModel.selectArtist(artistName)
+                                        navController.navigate(AppRoutes.Artist)
+                                    }
+                                )
+
+                                MainLibraryBar(
+                                    statusText = statusText,
+                                    onAboutClick = { navController.navigate(AppRoutes.About) },
+                                    onSettingsClick = { navController.navigate(AppRoutes.Settings) },
+                                    modifier = Modifier.align(Alignment.TopCenter)
+                                )
                             }
                         }
                         composable(AppRoutes.Settings) {

@@ -911,6 +911,8 @@ fun DeviceList(
 fun LibrarySection(
     viewModel: AppViewModel,
     modifier: Modifier = Modifier,
+    topContentPadding: Dp = 0.dp,
+    headerContent: (@Composable () -> Unit)? = null,
     onAlbumClick: (AlbumInfo) -> Unit = {},
     onArtistClick: (String) -> Unit = {}
 ) {
@@ -943,12 +945,19 @@ fun LibrarySection(
         }
 
         if (!isConfigured) {
-            Box(Modifier.fillMaxSize()) {
-                Text(
-                    "Set an output folder in Settings to browse your library",
-                    Modifier.align(Alignment.Center),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(top = topContentPadding)
+            ) {
+                headerContent?.invoke()
+                Box(Modifier.fillMaxWidth().weight(1f)) {
+                    Text(
+                        "Set an output folder in Settings to browse your library",
+                        Modifier.align(Alignment.Center),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         } else {
             LazyColumn(
@@ -956,8 +965,13 @@ fun LibrarySection(
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("library_vertical_list"),
-                contentPadding = PaddingValues(bottom = 24.dp)
+                contentPadding = PaddingValues(top = topContentPadding, bottom = 24.dp)
             ) {
+                if (headerContent != null) {
+                    item(key = "device_header", contentType = "device_header") {
+                        headerContent()
+                    }
+                }
                 item(key = "search_bar", contentType = "search_bar") {
                     OutlinedTextField(
                         value = searchQuery,

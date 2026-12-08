@@ -208,6 +208,18 @@ open class WiimOutputController(
     @Volatile
     private var lastLoggedTransportState: String? = null
 
+    @Volatile
+    private var pendingSeekPositionMs: Long? = null
+
+    @Volatile
+    private var seekGuardTargetMs: Long = 0L
+
+    @Volatile
+    private var seekGuardUntilMs: Long = 0L
+
+    private val deferredSeekLock = Any()
+    private var deferredSeekJob: Job? = null
+
     private val _tracks = MutableStateFlow<List<TrackInfo>>(emptyList())
     val tracks: StateFlow<List<TrackInfo>> = _tracks.asStateFlow()
 
@@ -360,8 +372,20 @@ open class WiimOutputController(
         observedRemotePlayingForCurrentTrack = false
         usingSingleUriMode = true
         lastLoggedTransportState = null
+        cancelDeferredSeek()
 
-        AppLogger.i(TAG, "Loading track index=$index id=${track.id} title='${track.title}' url=$trackUrl")
+        if (startPositionMs > 0L) {
+            pendingSeekPositionMs = startPositionMs
+            seekGuardTargetMs = startPositionMs
+            seekGuardUntilMs = System.currentTimeMillis() + 8000L
+            _positionMs.value = startPositionMs
+        } else {
+            pendingSeekPositionMs = null
+            seekGuardTargetMs = 0L
+            seekGuardUntilMs = 0L
+        }
+
+        AppLogger.i(TAG, "Loading track index=$index id=${track.id} title='${track.title}' url=$trackUrl startMs=$startPositionMs")
 
         // Primary path for ALL UPnP/WiiM devices: standard AVTransport SetAVTransportURI + Play
         val setUriOk = sendSoapAction(
@@ -390,19 +414,9 @@ open class WiimOutputController(
             }
 
             if (playOk) {
-                if (startPositionMs > 0L) {
-                    sendSoapAction(
-                        serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                        controlUrl = device.avTransportControlUrl,
-                        action = "Seek",
-                        body = """
-                            <InstanceID>0</InstanceID>
-                            <Unit>REL_TIME</Unit>
-                            <Target>${formatHhMmSs(startPositionMs)}</Target>
-                        """.trimIndent()
-                    )
-                }
-                if (!playWhenReady) {
+                if (playWhenReady && startPositionMs > 0L) {
+                    launchDeferredSeek(startPositionMs)
+                } else if (!playWhenReady) {
                     sendSoapAction(
                         serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
                         controlUrl = device.avTransportControlUrl,
@@ -424,10 +438,9 @@ open class WiimOutputController(
             AppLogger.i(TAG, "Falling back to LinkPlay direct track URL: setPlayerCmd:play:$trackUrl")
             val played = sendLinkPlayCommand("setPlayerCmd:play:$encodedTrackUrl")
             if (played) {
-                if (startPositionMs > 0L) {
-                    sendLinkPlayCommand("setPlayerCmd:seek:${startPositionMs / 1000L}")
-                }
-                if (!playWhenReady) {
+                if (playWhenReady && startPositionMs > 0L) {
+                    launchDeferredSeek(startPositionMs)
+                } else if (!playWhenReady) {
                     sendLinkPlayCommand("setPlayerCmd:pause")
                 }
                 return true
@@ -435,7 +448,139 @@ open class WiimOutputController(
             AppLogger.w(TAG, "LinkPlay direct track play fallback also failed")
         }
 
+        pendingSeekPositionMs = null
+        seekGuardUntilMs = 0L
         return false
+    }
+
+    private fun cancelDeferredSeek() {
+        synchronized(deferredSeekLock) {
+            deferredSeekJob?.cancel()
+            deferredSeekJob = null
+        }
+    }
+
+    private fun launchDeferredSeek(targetMs: Long) {
+        if (targetMs <= 0L || released) return
+        val generationMs = targetMs
+        synchronized(deferredSeekLock) {
+            deferredSeekJob?.cancel()
+            deferredSeekJob = scope.launch {
+                val maxAttempts = 25 // ~3.75s max wait for stream open & status=play
+                var ready = false
+                for (attempt in 0 until maxAttempts) {
+                    if (!isActive || released) return@launch
+                    val state = queryRemotePlaybackState()
+                    if (state.isPlaying) {
+                        ready = true
+                        AppLogger.d(TAG, "Speaker '${device.friendlyName}' reached play state after ${attempt * 150}ms; seeking to ${generationMs}ms")
+                        break
+                    }
+                    delay(150L)
+                }
+                if (!ready) {
+                    AppLogger.w(TAG, "Timed out waiting for play state on '${device.friendlyName}'; attempting seek to ${generationMs}ms anyway")
+                }
+
+                sendSeekWithFallback(generationMs)
+
+                if (generationMs >= 3000L) {
+                    delay(650L)
+                    if (!isActive || released) return@launch
+                    val verifyState = queryRemotePlaybackState()
+                    val observedPos = verifyState.positionMs
+                    val minExpected = (generationMs - 5000L).coerceAtLeast(1500L)
+                    if (observedPos != null && observedPos < minExpected) {
+                        AppLogger.w(
+                            TAG,
+                            "Speaker '${device.friendlyName}' still at ${observedPos}ms after seek to ${generationMs}ms; retrying seek"
+                        )
+                        sendSeekWithFallback(generationMs)
+                    }
+                }
+
+                if (pendingSeekPositionMs == generationMs) {
+                    pendingSeekPositionMs = null
+                }
+                seekGuardUntilMs = System.currentTimeMillis() + 2000L
+            }
+        }
+    }
+
+    internal suspend fun awaitPendingSeekForTest() {
+        val job = synchronized(deferredSeekLock) { deferredSeekJob }
+        job?.join()
+    }
+
+    private data class RemotePlaybackState(
+        val isPlaying: Boolean,
+        val positionMs: Long?
+    )
+
+    private fun queryRemotePlaybackState(): RemotePlaybackState {
+        if (device.supportsLinkPlay) {
+            val (code, body) = transport.get(
+                "${device.baseUrl}/httpapi.asp?command=getPlayerStatusEx",
+                connectTimeoutMs = 1000,
+                readTimeoutMs = 1500
+            )
+            if (code in 200..299 && !body.isNullOrBlank()) {
+                try {
+                    val json = JSONObject(body)
+                    val statusStr = json.optString("status").ifBlank { json.optString("play_status") }
+                    val playing = statusStr.equals("play", ignoreCase = true) ||
+                        statusStr.equals("playing", ignoreCase = true)
+                    val pos = if (json.has("curpos")) {
+                        val rawPos = json.optString("curpos").toLongOrNull() ?: json.optLong("curpos", -1L)
+                        if (rawPos >= 0L) normalizeCurposMs(rawPos) else 0L
+                    } else {
+                        null
+                    }
+                    return RemotePlaybackState(playing, pos)
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        val transportXml = sendSoapActionWithResponse(
+            serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+            controlUrl = device.avTransportControlUrl,
+            action = "GetTransportInfo",
+            body = "<InstanceID>0</InstanceID>"
+        )
+        val playing = transportXml?.let { parseTransportStateFromSoap(it) } == "PLAYING"
+        val posXml = if (playing) {
+            sendSoapActionWithResponse(
+                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                controlUrl = device.avTransportControlUrl,
+                action = "GetPositionInfo",
+                body = "<InstanceID>0</InstanceID>"
+            )
+        } else {
+            null
+        }
+        val pos = posXml?.let { parseRelTimeFromSoap(it) }
+        return RemotePlaybackState(playing, pos)
+    }
+
+    private fun sendSeekWithFallback(targetMs: Long): Boolean {
+        val clampedMs = targetMs.coerceAtLeast(0L)
+        val targetRelTime = formatHhMmSs(clampedMs)
+        val upnpOk = sendSoapAction(
+            serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+            controlUrl = device.avTransportControlUrl,
+            action = "Seek",
+            body = """
+                <InstanceID>0</InstanceID>
+                <Unit>REL_TIME</Unit>
+                <Target>$targetRelTime</Target>
+            """.trimIndent()
+        )
+        AppLogger.i(TAG, "Seek SOAP target=$targetRelTime (${clampedMs}ms) -> ok=$upnpOk")
+        if (!upnpOk && device.supportsLinkPlay) {
+            return sendLinkPlayCommand("setPlayerCmd:seek:${clampedMs / 1000L}")
+        }
+        return upnpOk
     }
 
     private fun queueNextUriBestEffort(tracks: List<TrackInfo>, currentIndex: Int, port: Int) {
@@ -483,6 +628,7 @@ open class WiimOutputController(
 
     override suspend fun play() {
         _isPlaying.value = true
+        val pendingTarget = pendingSeekPositionMs
         withContext(Dispatchers.IO) {
             val upnpOk = sendSoapAction(
                 serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
@@ -492,6 +638,9 @@ open class WiimOutputController(
             )
             if (!upnpOk && device.supportsLinkPlay) {
                 sendLinkPlayCommand("setPlayerCmd:resume")
+            }
+            if (pendingTarget != null && pendingTarget > 0L) {
+                launchDeferredSeek(pendingTarget)
             }
         }
     }
@@ -517,21 +666,13 @@ open class WiimOutputController(
 
     override suspend fun seekTo(positionMs: Long) {
         val targetMs = positionMs.coerceAtLeast(0L)
+        pendingSeekPositionMs = null
+        cancelDeferredSeek()
+        seekGuardTargetMs = targetMs
+        seekGuardUntilMs = System.currentTimeMillis() + 3000L
         _positionMs.value = targetMs
         withContext(Dispatchers.IO) {
-            val upnpOk = sendSoapAction(
-                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                controlUrl = device.avTransportControlUrl,
-                action = "Seek",
-                body = """
-                    <InstanceID>0</InstanceID>
-                    <Unit>REL_TIME</Unit>
-                    <Target>${formatHhMmSs(targetMs)}</Target>
-                """.trimIndent()
-            )
-            if (!upnpOk && device.supportsLinkPlay) {
-                sendLinkPlayCommand("setPlayerCmd:seek:${targetMs / 1000L}")
-            }
+            sendSeekWithFallback(targetMs)
         }
     }
 
@@ -687,6 +828,7 @@ open class WiimOutputController(
         if (released) return
         released = true
         AppLogger.i(TAG, "Releasing controller for '${device.friendlyName}'")
+        cancelDeferredSeek()
         stopPolling()
         withContext(Dispatchers.IO) {
             val stopped = sendSoapAction(
@@ -769,7 +911,7 @@ open class WiimOutputController(
             if (json.has("curpos")) {
                 val rawPos = json.optString("curpos").toLongOrNull() ?: json.optLong("curpos", -1L)
                 if (rawPos >= 0L) {
-                    _positionMs.value = normalizeCurposMs(rawPos)
+                    applyPolledPositionMs(normalizeCurposMs(rawPos))
                 }
             }
 
@@ -814,7 +956,7 @@ open class WiimOutputController(
             body = "<InstanceID>0</InstanceID>"
         ) ?: return false
 
-        parseRelTimeFromSoap(posXml)?.let { _positionMs.value = it }
+        parseRelTimeFromSoap(posXml)?.let { applyPolledPositionMs(it) }
 
         val transportXml = sendSoapActionWithResponse(
             serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
@@ -838,6 +980,27 @@ open class WiimOutputController(
             }
         }
         return true
+    }
+
+    private fun applyPolledPositionMs(normalizedPosMs: Long) {
+        val pending = pendingSeekPositionMs
+        if (pending != null && pending > 0L) {
+            if (kotlin.math.abs(normalizedPosMs - pending) <= 4000L) {
+                pendingSeekPositionMs = null
+                _positionMs.value = normalizedPosMs
+            }
+            return
+        }
+
+        val now = System.currentTimeMillis()
+        if (now < seekGuardUntilMs) {
+            if (kotlin.math.abs(normalizedPosMs - seekGuardTargetMs) > 4000L) {
+                return
+            }
+            seekGuardUntilMs = 0L
+        }
+
+        _positionMs.value = normalizedPosMs
     }
 
     private fun handleRemoteStopped() {

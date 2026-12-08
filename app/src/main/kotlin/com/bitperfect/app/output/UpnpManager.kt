@@ -222,6 +222,8 @@ open class UpnpManager(
                 }
                 _devices.value = mergedById.values.toList()
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             AppLogger.w(TAG, "SSDP discovery pass failed: ${e.message}")
         } finally {

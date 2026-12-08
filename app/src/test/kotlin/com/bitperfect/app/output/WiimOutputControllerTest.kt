@@ -53,7 +53,12 @@ class WiimOutputControllerTest {
     @Test
     fun `takeOver on WiiM uses UPnP SetAVTransportURI with DIDL res metadata and honors paused state and delay offset`() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val transport = RecordingTransport()
+        var remoteStatusJson = """{"status":"load","curpos":"0","vol":"18"}"""
+        val transport = RecordingTransport(
+            getHandler = { url ->
+                if (url.contains("getPlayerStatusEx")) 200 to remoteStatusJson else 200 to "OK"
+            }
+        )
         val controller = WiimOutputController(
             context = context,
             device = linkPlayDevice(),
@@ -73,14 +78,26 @@ class WiimOutputControllerTest {
         assertTrue(ok)
         assertFalse(controller.isPlaying.value)
         assertEquals(1, controller.currentTrackIndex.value)
+        assertEquals(16_000L, controller.positionMs.value)
         assertTrue(transport.soapActions.any { it.endsWith("#SetAVTransportURI") })
         assertTrue(transport.soapActions.any { it.endsWith("#SetNextAVTransportURI") })
         assertTrue(transport.soapActions.any { it.endsWith("#Pause") })
-        assertTrue(transport.soapBodies.any { it.contains("<Target>00:00:16</Target>") }) // 15s + 1s delay
+        assertFalse(transport.soapActions.any { it.endsWith("#Seek") })
         assertTrue(transport.soapBodies.any { it.contains("protocolInfo=&quot;http-get:*:audio/flac:*&quot;") })
         assertTrue(transport.soapBodies.any { it.contains("/track/2.flac") })
         assertTrue(transport.getUrls.any { it.contains("setPlayerCmd:loopmode:3") })
         assertFalse(transport.getUrls.any { it.contains("playlist.m3u8") })
+
+        // Poll returning status=load curpos=0 while paused must not clobber handover timestamp
+        assertTrue(controller.pollOnce())
+        assertEquals(16_000L, controller.positionMs.value)
+
+        // Resuming playback triggers the deferred seek to 16s once speaker reaches play state
+        remoteStatusJson = """{"status":"play","curpos":"16000","vol":"18"}"""
+        controller.play()
+        controller.awaitPendingSeekForTest()
+        assertTrue(transport.soapActions.any { it.endsWith("#Seek") })
+        assertTrue(transport.soapBodies.any { it.contains("<Target>00:00:16</Target>") }) // 15s + 1s delay
 
         controller.release()
     }
@@ -237,7 +254,17 @@ class WiimOutputControllerTest {
     @Test
     fun `generic UPnP renderer uses SetAVTransportURI Play Seek and Pause SOAP actions`() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val transport = RecordingTransport()
+        val transport = RecordingTransport(
+            postSoapHandler = { _, action, _ ->
+                when {
+                    action.endsWith("#GetTransportInfo") ->
+                        200 to "<CurrentTransportState>PLAYING</CurrentTransportState>"
+                    action.endsWith("#GetPositionInfo") ->
+                        200 to "<RelTime>00:01:05</RelTime>"
+                    else -> 200 to "<ok/>"
+                }
+            }
+        )
         val genericUpnp = OutputDevice.Upnp(
             udn = "kef-1",
             friendlyName = "KEF Speaker",
@@ -248,6 +275,7 @@ class WiimOutputControllerTest {
 
         val ok = controller.takeOver(sampleTracks(), startIndex = 0, startPositionMs = 65_000L, playWhenReady = true)
         assertTrue(ok)
+        controller.awaitPendingSeekForTest()
         assertTrue(transport.soapActions.any { it.endsWith("#SetAVTransportURI") })
         assertTrue(transport.soapActions.any { it.endsWith("#Play") })
         assertTrue(transport.soapActions.any { it.endsWith("#Seek") })
@@ -257,6 +285,121 @@ class WiimOutputControllerTest {
 
         controller.setVolume(40)
         assertTrue(transport.soapActions.any { it.endsWith("#SetVolume") })
+
+        controller.release()
+    }
+
+    @Test
+    fun `deferred handover seek waits for speaker play state instead of seeking during load`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val statusPollCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val seekSent = java.util.concurrent.atomic.AtomicBoolean(false)
+        val seekCount = java.util.concurrent.atomic.AtomicInteger(0)
+
+        val transport = RecordingTransport(
+            getHandler = { url ->
+                if (url.contains("getPlayerStatusEx")) {
+                    val count = statusPollCount.incrementAndGet()
+                    when {
+                        count <= 2 -> 200 to """{"status":"load","curpos":"0","vol":"18"}"""
+                        !seekSent.get() -> 200 to """{"status":"play","curpos":"-557","vol":"18"}"""
+                        else -> 200 to """{"status":"play","curpos":"141000","vol":"18"}"""
+                    }
+                } else {
+                    200 to "OK"
+                }
+            },
+            postSoapHandler = { _, action, _ ->
+                if (action.endsWith("#Seek")) {
+                    seekSent.set(true)
+                    seekCount.incrementAndGet()
+                }
+                200 to "<ok/>"
+            }
+        )
+        val controller = WiimOutputController(
+            context = context,
+            device = linkPlayDevice(),
+            transport = transport
+        )
+
+        val ok = controller.takeOver(
+            tracks = sampleTracks(),
+            startIndex = 0,
+            startPositionMs = 141_231L,
+            playWhenReady = true
+        )
+        assertTrue(ok)
+        assertEquals(141_231L, controller.positionMs.value)
+
+        controller.awaitPendingSeekForTest()
+
+        assertTrue(statusPollCount.get() >= 3)
+        assertEquals(1, seekCount.get())
+        assertTrue(transport.soapBodies.any { it.contains("<Target>00:02:21</Target>") })
+
+        controller.release()
+    }
+
+    @Test
+    fun `deferred handover seek retries once when speaker stays at zero after initial seek`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val seekCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val transport = RecordingTransport(
+            getHandler = { url ->
+                if (url.contains("getPlayerStatusEx")) {
+                    200 to """{"status":"play","curpos":"0","vol":"18"}"""
+                } else {
+                    200 to "OK"
+                }
+            },
+            postSoapHandler = { _, action, _ ->
+                if (action.endsWith("#Seek")) {
+                    seekCount.incrementAndGet()
+                }
+                200 to "<ok/>"
+            }
+        )
+        val controller = WiimOutputController(
+            context = context,
+            device = linkPlayDevice(),
+            transport = transport
+        )
+
+        assertTrue(controller.takeOver(sampleTracks(), startIndex = 0, startPositionMs = 141_231L, playWhenReady = true))
+        controller.awaitPendingSeekForTest()
+
+        assertEquals(2, seekCount.get())
+        controller.release()
+    }
+
+    @Test
+    fun `pollOnce ignores stale curpos 0 during seek guard window`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        var polledJson = """{"status":"play","curpos":"0","vol":"18"}"""
+        val transport = RecordingTransport(
+            getHandler = { url ->
+                if (url.contains("getPlayerStatusEx")) 200 to polledJson else 200 to "OK"
+            }
+        )
+        val controller = WiimOutputController(
+            context = context,
+            device = linkPlayDevice(),
+            transport = transport
+        )
+
+        assertTrue(controller.takeOver(sampleTracks(), startIndex = 0, startPositionMs = 0L, playWhenReady = true))
+        controller.seekTo(42_500L)
+        assertEquals(42_500L, controller.positionMs.value)
+
+        // Stale curpos=0 immediately after seek must be ignored while guard is active
+        assertTrue(controller.pollOnce())
+        assertEquals(42_500L, controller.positionMs.value)
+
+        // Position near seek target clears guard and updates smoothly
+        polledJson = """{"status":"play","curpos":"43000","vol":"18"}"""
+        assertTrue(controller.pollOnce())
+        assertEquals(43_000L, controller.positionMs.value)
 
         controller.release()
     }
