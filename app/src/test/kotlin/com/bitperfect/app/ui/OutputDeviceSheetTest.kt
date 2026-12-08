@@ -1,8 +1,11 @@
 package com.bitperfect.app.ui
 
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextInput
 import com.bitperfect.core.output.OutputDevice
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -76,5 +79,66 @@ class OutputDeviceSheetTest {
 
         composeTestRule.onNodeWithText("Bluetooth Speakers").performClick()
         assertEquals(btDevice, selectedDevice)
+    }
+
+    @Test
+    fun groupedSectionsConnectingIndicatorErrorBannerAndHardwareVolumeFooterRender() {
+        val phone = OutputDevice.ThisPhone
+        val dac = OutputDevice.UsbDac(deviceId = 5, productName = "Chord Mojo 2")
+        val wifi = OutputDevice.Upnp(udn = "wiim-1", friendlyName = "Living Room WiiM", ipAddress = "192.168.1.50")
+
+        composeTestRule.setContent {
+            OutputDeviceSheet(
+                devices = listOf(phone, dac, wifi),
+                activeDevice = dac,
+                onDeviceSelected = {},
+                connectingDeviceId = wifi.id,
+                errorMessage = "Couldn't connect to Kitchen WiiM",
+                onVolumeChange = {}
+            )
+        }
+
+        composeTestRule.onNodeWithText("This Device & Bluetooth").assertExists()
+        composeTestRule.onNodeWithText("USB DACs").assertExists()
+        composeTestRule.onNodeWithText("Wi-Fi Speakers").assertExists()
+        composeTestRule.onNodeWithText("Chord Mojo 2").assertExists()
+        composeTestRule.onNodeWithText("Living Room WiiM").assertExists()
+        composeTestRule.onNodeWithText("Connecting…").assertExists()
+        composeTestRule.onNodeWithText("Couldn't connect to Kitchen WiiM").assertExists()
+        composeTestRule.onNodeWithText("Bit-Perfect · Hardware DAC volume").assertExists()
+    }
+
+    @Test
+    fun usbPermissionPendingRowAndSpeakerPreferencesDialogInvokeCallbacks() {
+        var permissionRequested = false
+        var savedName: String? = null
+        var savedDelay: Int? = null
+        val wifi = OutputDevice.Upnp(udn = "wiim-2", friendlyName = "Office WiiM", ipAddress = "192.168.1.51")
+
+        composeTestRule.setContent {
+            OutputDeviceSheet(
+                devices = listOf(OutputDevice.ThisPhone, wifi),
+                activeDevice = OutputDevice.ThisPhone,
+                onDeviceSelected = {},
+                usbDacState = com.bitperfect.core.output.UsbDacState.PermissionPending(9, "FiiO KA13"),
+                onRequestUsbPermission = { permissionRequested = true },
+                onUpdateSpeakerPreferences = { _, name, delay ->
+                    savedName = name
+                    savedDelay = delay
+                },
+                onVolumeChange = {}
+            )
+        }
+
+        composeTestRule.onNode(hasTestTag("usb_dac_permission_row")).performScrollTo().performClick()
+        assertEquals(true, permissionRequested)
+
+        composeTestRule.onNode(hasTestTag("speaker_prefs_button_${wifi.id}")).performScrollTo().performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Speaker Preferences").assertExists()
+        composeTestRule.onNode(hasTestTag("speaker_custom_name_input")).performTextInput("Studio Desk")
+        composeTestRule.onNode(hasTestTag("speaker_prefs_save_button")).performClick()
+        assertEquals("Studio Desk", savedName)
+        assertEquals(0, savedDelay)
     }
 }

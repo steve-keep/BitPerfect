@@ -875,4 +875,82 @@ class AppViewModelTest {
         job.cancel()
         job.join()
     }
+
+    @Test
+    fun testOutputSheetDiscoveryLifecycleAndSelectionBehavior() = runTest(testScheduler) {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val mockOutputRepo = fakeOutputRepository(application, mockRepository)
+        val mockLibraryRepo = org.mockito.Mockito.mock(com.bitperfect.app.library.LibraryRepository::class.java)
+        org.mockito.Mockito.`when`(mockLibraryRepo.onLibraryUpdated).thenReturn(kotlinx.coroutines.flow.MutableSharedFlow())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLibrary(org.mockito.Mockito.any())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getTotalTracks(org.mockito.Mockito.any())).thenReturn(0)
+        org.mockito.Mockito.`when`(mockLibraryRepo.getRecentlyPlayedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLatestRippedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+
+        val vm = AppViewModel(application, mockRepository, mockOutputRepo, mockLibraryRepo, testDispatcher, lookupMusicBrainz = { null })
+        val wifi = com.bitperfect.core.output.OutputDevice.Upnp("u1", "WiiM Pro", "192.168.1.50")
+
+        // Open sheet triggers live discovery
+        vm.openOutputDeviceSheet()
+        io.mockk.verify { mockOutputRepo.clearSheetError() }
+        io.mockk.verify { mockOutputRepo.startLiveDiscovery() }
+        assertTrue(vm.showOutputSheet.value)
+
+        // Failed switch keeps sheet open
+        io.mockk.coEvery { mockOutputRepo.switchToAndAwait(wifi, any(), any()) } returns false
+        vm.selectOutputDevice(wifi)
+        advanceUntilIdle()
+        assertTrue(vm.showOutputSheet.value)
+
+        // Successful switch closes sheet and stops live discovery
+        io.mockk.coEvery { mockOutputRepo.switchToAndAwait(wifi, any(), any()) } returns true
+        vm.selectOutputDevice(wifi)
+        advanceUntilIdle()
+        assertTrue(!vm.showOutputSheet.value)
+        io.mockk.verify { mockOutputRepo.stopLiveDiscovery() }
+    }
+
+    @Test
+    fun testUsbDacFormatPrefixAndUpnpPollPositionSkip() = runTest(testScheduler) {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val mockOutputRepo = fakeOutputRepository(application, mockRepository)
+        val activeDeviceFlow = mockOutputRepo.activeDevice as MutableStateFlow<com.bitperfect.core.output.OutputDevice>
+        val remotePosFlow = mockOutputRepo.positionMs as MutableStateFlow<Long>
+        val mockLibraryRepo = org.mockito.Mockito.mock(com.bitperfect.app.library.LibraryRepository::class.java)
+        org.mockito.Mockito.`when`(mockLibraryRepo.onLibraryUpdated).thenReturn(kotlinx.coroutines.flow.MutableSharedFlow())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLibrary(org.mockito.Mockito.any())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getTotalTracks(org.mockito.Mockito.any())).thenReturn(0)
+        org.mockito.Mockito.`when`(mockLibraryRepo.getRecentlyPlayedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLatestRippedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+
+        val vm = AppViewModel(application, mockRepository, mockOutputRepo, mockLibraryRepo, testDispatcher, lookupMusicBrainz = { null })
+        val collectJob = launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.trackFormatInfo.collect {}
+        }
+
+        val dac = com.bitperfect.core.output.OutputDevice.UsbDac(1, "Chord Mojo", protocol = com.bitperfect.core.output.UacProtocol.UAC2)
+        activeDeviceFlow.value = dac
+        advanceUntilIdle()
+        assertEquals("BIT-PERFECT · UAC2", vm.trackFormatInfo.value)
+
+        // While Upnp is active, pollPosition uses remote flow without polling playerRepository.pollPosition()
+        val wifi = com.bitperfect.core.output.OutputDevice.Upnp("u2", "WiiM", "192.168.1.60")
+        activeDeviceFlow.value = wifi
+        remotePosFlow.value = 9876L
+        advanceUntilIdle()
+        vm.pollPosition()
+        advanceUntilIdle()
+        verify(mockRepository, org.mockito.Mockito.never()).pollPosition()
+        assertEquals(9876L, vm.positionMs.value)
+
+        // On local playback, pollPosition delegates to playerRepository.pollPosition()
+        activeDeviceFlow.value = com.bitperfect.core.output.OutputDevice.ThisPhone
+        advanceUntilIdle()
+        vm.pollPosition()
+        advanceUntilIdle()
+        verify(mockRepository, org.mockito.Mockito.times(1)).pollPosition()
+
+        collectJob.cancel()
+        collectJob.join()
+    }
 }

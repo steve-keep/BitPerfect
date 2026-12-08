@@ -40,4 +40,21 @@
     </plurals>
     <string name="settings_clear_drive_cache_toast_cleared">Drive detection cache cleared</string>
     <string name="settings_clear_drive_cache_toast_empty">Drive detection cache is already empty</string>
+
+    <string name="output_sheet_title">Connect</string>
+    <string name="output_group_local">This Device &amp; Bluetooth</string>
+    <string name="output_group_usb_dac">USB DACs</string>
+    <string name="output_group_wifi">Wi-Fi Speakers</string>
+    <string name="output_connecting">Connecting…</string>
+    <string name="output_searching_wifi">Searching…</string>
+    <string name="output_usb_permission_needed">Tap to allow USB audio access</string>
+    <string name="output_dac_bit_perfect_badge">Bit-Perfect · Hardware DAC volume</string>
+    <string name="output_volume_label">Volume</string>
+    <string name="speaker_prefs_title">Speaker Preferences</string>
+    <string name="speaker_prefs_custom_name">Custom Display Name</string>
+    <string name="speaker_prefs_delay_label">Audio Sync Delay</string>
+    <string name="speaker_prefs_multiroom_note">Preferences are remembered per speaker for seamless switching and future multi-room grouping.</string>
+    <string name="speaker_prefs_save">Save</string>
+    <string name="speaker_prefs_reset">Reset</string>
+    <string name="speaker_prefs_cancel">Cancel</string>
 </resources>

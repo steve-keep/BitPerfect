@@ -63,7 +63,8 @@ fun NowPlayingBar(
     onOutputDeviceClick: () -> Unit,
     onExpand: () -> Unit,
     modifier: Modifier = Modifier,
-    primaryColor: Color = MaterialTheme.colorScheme.primary
+    primaryColor: Color = MaterialTheme.colorScheme.primary,
+    activeOutputName: String? = null
 ) {
     val isPlaying by isPlayingFlow.collectAsState()
 
@@ -143,18 +144,22 @@ fun NowPlayingBar(
                         }
                     }
 
-                    if (enabled) {
-                        IconButton(
-                            onClick = onOutputDeviceClick,
-                            modifier = Modifier.size(48.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Speaker,
-                                contentDescription = "Output Device",
-                                tint = if (isExternalOutput) primaryColor else Color.White.copy(alpha = 0.85f),
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
+                    IconButton(
+                        onClick = onOutputDeviceClick,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("mini_player_output_device_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Speaker,
+                            contentDescription = if (!activeOutputName.isNullOrBlank()) {
+                                "Output Device: $activeOutputName"
+                            } else {
+                                "Output Device"
+                            },
+                            tint = if (isExternalOutput) primaryColor else Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(22.dp)
+                        )
                     }
 
                     Spacer(modifier = Modifier.width(8.dp))

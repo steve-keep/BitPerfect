@@ -221,4 +221,31 @@ class NowPlayingBarTest {
             )
             .assertExists()
     }
+
+    @Test
+    fun outputSpeakerButtonAlwaysAccessibleAndInvokesCallback() {
+        var speakerClicked = false
+        composeTestRule.setContent {
+            NowPlayingBar(
+                isPlayingFlow = kotlinx.coroutines.flow.MutableStateFlow(false),
+                currentTrackTitle = "Song",
+                currentTrackArtist = "Artist",
+                currentAlbumArtUri = null,
+                onPlayPause = {},
+                enabled = true,
+                isExternalOutput = true,
+                activeOutputName = "Living Room WiiM",
+                onOutputDeviceClick = { speakerClicked = true },
+                onExpand = {}
+            )
+        }
+
+        val btn = composeTestRule.onNodeWithTag("mini_player_output_device_button", useUnmergedTree = true)
+        btn.assertIsDisplayed()
+        composeTestRule.onNode(
+            androidx.compose.ui.test.hasContentDescription("Output Device: Living Room WiiM")
+        ).assertExists()
+        btn.performClick()
+        assert(speakerClicked)
+    }
 }

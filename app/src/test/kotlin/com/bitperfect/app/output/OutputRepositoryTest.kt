@@ -202,4 +202,161 @@ class OutputRepositoryTest {
             kotlinx.coroutines.Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun `transactional Wi-Fi switch failure keeps previous device active and emits error`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        kotlinx.coroutines.Dispatchers.setMain(dispatcher)
+        try {
+            val context = ApplicationProvider.getApplicationContext<BitPerfectApplication>()
+            val wifiSpeaker = com.bitperfect.core.output.OutputDevice.Upnp(
+                udn = "wiim-fail",
+                friendlyName = "Kitchen WiiM",
+                ipAddress = "192.168.1.90"
+            )
+            val failingController = mock(WiimOutputController::class.java)
+            `when`(
+                failingController.takeOver(
+                    tracks = org.mockito.ArgumentMatchers.anyList(),
+                    startIndex = org.mockito.ArgumentMatchers.anyInt(),
+                    startPositionMs = org.mockito.ArgumentMatchers.anyLong(),
+                    playWhenReady = org.mockito.ArgumentMatchers.anyBoolean(),
+                    shuffleModeEnabled = org.mockito.ArgumentMatchers.anyBoolean(),
+                    repeatMode = org.mockito.ArgumentMatchers.anyInt()
+                )
+            ).thenReturn(false)
+
+            val repo = OutputRepository(
+                context = context,
+                playerRepository = mockPlayerRepository,
+                scope = backgroundScope,
+                wiimControllerFactory = { _, _, _ -> failingController }
+            )
+
+            val track = TrackInfo(1L, "Song", "Artist", "Album", 100_000L, 1, null, null, -1L)
+            val result = repo.switchToAndAwait(wifiSpeaker, listOf(track), 0)
+
+            org.junit.Assert.assertFalse(result)
+            assertEquals(com.bitperfect.core.output.OutputDevice.ThisPhone, repo.activeDevice.value)
+            assertEquals("Couldn't connect to Kitchen WiiM", repo.sheetErrorMessage.value)
+            repo.release()
+        } finally {
+            kotlinx.coroutines.Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `successful Wi-Fi switch delegates controls and external disconnect reverts to ThisPhone paused`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        kotlinx.coroutines.Dispatchers.setMain(dispatcher)
+        try {
+            val context = ApplicationProvider.getApplicationContext<BitPerfectApplication>()
+            val prefsRepo = com.bitperfect.core.output.SpeakerPreferencesRepository(context)
+            prefsRepo.resetDevicePreferences("wiim-ok")
+
+            val wifiSpeaker = com.bitperfect.core.output.OutputDevice.Upnp(
+                udn = "wiim-ok",
+                friendlyName = "Living Room WiiM",
+                ipAddress = "192.168.1.55"
+            )
+            val transport = object : WiimOutputController.RemoteHttpTransport {
+                override fun get(url: String, connectTimeoutMs: Int, readTimeoutMs: Int) = 200 to "{}"
+                override fun postSoap(url: String, soapAction: String, envelope: String) = 200 to "<ok/>"
+            }
+
+            lateinit var capturedLostCallback: () -> Unit
+            val repo = OutputRepository(
+                context = context,
+                playerRepository = mockPlayerRepository,
+                scope = backgroundScope,
+                speakerPreferencesRepository = prefsRepo,
+                wiimControllerFactory = { dev, delayProvider, onLost ->
+                    capturedLostCallback = onLost
+                    WiimOutputController(context, dev, delayProvider, onLost, transport)
+                }
+            )
+
+            val track = TrackInfo(10L, "Movies", "Alien Ant Farm", "ANThology", 195_000L, 2, null, null, -1L)
+            `when`(mockPlayerRepository.captureSnapshot(listOf(track), 0)).thenReturn(
+                com.bitperfect.core.output.PlaybackSnapshot(
+                    tracks = listOf(track),
+                    currentIndex = 0,
+                    positionMs = 24_000L,
+                    isPlaying = true,
+                    shuffleModeEnabled = true,
+                    repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
+                )
+            )
+
+            val switched = repo.switchToAndAwait(wifiSpeaker, listOf(track), 0)
+            org.junit.Assert.assertTrue(switched)
+            assertEquals(wifiSpeaker, repo.activeDevice.value)
+            org.junit.Assert.assertTrue(repo.routingState.value.castPlayer != null)
+
+            // Remote volume adjustment updates unified volume
+            repo.setVolume(77)
+            assertEquals(77, repo.volume.value)
+
+            // Simulate Wi-Fi drop mid-song -> pauses and reverts to ThisPhone
+            capturedLostCallback()
+            testScheduler.advanceUntilIdle()
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            assertEquals(com.bitperfect.core.output.OutputDevice.ThisPhone, repo.activeDevice.value)
+            org.junit.Assert.assertTrue(repo.routingState.value.pauseOnSwitch)
+            org.junit.Assert.assertNull(repo.routingState.value.castPlayer)
+            assertEquals("Living Room WiiM disconnected. Playback paused.", repo.sheetErrorMessage.value)
+
+            repo.release()
+            testScheduler.advanceUntilIdle()
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        } finally {
+            kotlinx.coroutines.Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    fun `USB DAC routing toggles useUsbAudioSink and speaker preferences apply custom names and delay`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        kotlinx.coroutines.Dispatchers.setMain(dispatcher)
+        try {
+            val context = ApplicationProvider.getApplicationContext<BitPerfectApplication>()
+            val prefsRepo = com.bitperfect.core.output.SpeakerPreferencesRepository(context)
+            prefsRepo.resetDevicePreferences("usb_dac_7")
+
+            val repo = OutputRepository(
+                context = context,
+                playerRepository = mockPlayerRepository,
+                scope = backgroundScope,
+                speakerPreferencesRepository = prefsRepo
+            )
+
+            val dac = com.bitperfect.core.output.OutputDevice.UsbDac(
+                deviceId = 7,
+                productName = "Chord Mojo 2",
+                protocol = com.bitperfect.core.output.UacProtocol.UAC2
+            )
+            repo.setSpeakerCustomName(dac.id, "Desk Reference DAC")
+            repo.setSpeakerAudioDelayMs(dac.id, 150)
+            assertEquals("Desk Reference DAC", repo.resolveDisplayName(dac))
+
+            val track = TrackInfo(1L, "Track", "Artist", "Album", 120_000L, 1, null, null, -1L)
+            `when`(mockPlayerRepository.captureSnapshot(listOf(track), 0)).thenReturn(
+                com.bitperfect.core.output.PlaybackSnapshot(listOf(track), 0, 1000L, true)
+            )
+
+            val ok = repo.switchToAndAwait(dac, listOf(track), 0)
+            org.junit.Assert.assertTrue(ok)
+            assertEquals(dac, repo.activeDevice.value)
+            org.junit.Assert.assertTrue(repo.routingState.value.useUsbAudioSink)
+            assertEquals(1150L, repo.routingState.value.snapshot?.positionMs)
+
+            // Back to ThisPhone turns off UsbAudioSink
+            repo.switchToAndAwait(com.bitperfect.core.output.OutputDevice.ThisPhone, listOf(track), 0)
+            org.junit.Assert.assertFalse(repo.routingState.value.useUsbAudioSink)
+
+            repo.release()
+        } finally {
+            kotlinx.coroutines.Dispatchers.resetMain()
+        }
+    }
 }

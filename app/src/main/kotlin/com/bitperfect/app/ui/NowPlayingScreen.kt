@@ -62,7 +62,11 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.filled.Repeat
+import androidx.compose.material.icons.filled.RepeatOne
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Speaker
+import androidx.media3.common.Player
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.Layout
@@ -120,6 +124,8 @@ fun NowPlayingScreen(
     val currentMediaId by viewModel.currentMediaId.collectAsState()
     val currentTrackState = viewModel.currentTrack.collectAsState()
     val currentTrack = currentTrackState.value
+    val shuffleModeEnabled by viewModel.shuffleModeEnabled.collectAsState()
+    val repeatMode by viewModel.repeatMode.collectAsState()
 
     var showLyrics by rememberSaveable { mutableStateOf(false) }
 
@@ -684,7 +690,6 @@ fun NowPlayingScreen(
             ) {
                 IconButton(
                     onClick = onOutputDeviceClick,
-                    enabled = enabled,
                     modifier = Modifier
                         .size(48.dp)
                         .testTag("now_playing_output_device_button")
@@ -692,10 +697,48 @@ fun NowPlayingScreen(
                     Icon(
                         imageVector = Icons.Default.Speaker,
                         contentDescription = "Output Device",
-                        tint = if (isExternalOutput) primaryColor else Color.White.copy(alpha = if (enabled) 0.85f else 0.4f),
+                        tint = if (isExternalOutput) primaryColor else Color.White.copy(alpha = 0.85f),
                         modifier = Modifier
                             .size(30.dp)
                             .testTag("now_playing_output_device_icon")
+                    )
+                }
+
+                IconButton(
+                    onClick = { viewModel.toggleShuffle() },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("now_playing_shuffle_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Shuffle,
+                        contentDescription = if (shuffleModeEnabled) "Shuffle On" else "Shuffle Off",
+                        tint = if (shuffleModeEnabled) primaryColor else Color.White.copy(alpha = 0.6f),
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = { viewModel.cycleRepeatMode() },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("now_playing_repeat_button")
+                ) {
+                    val repeatIcon = if (repeatMode == Player.REPEAT_MODE_ONE) {
+                        Icons.Default.RepeatOne
+                    } else {
+                        Icons.Default.Repeat
+                    }
+                    val repeatActive = repeatMode != Player.REPEAT_MODE_OFF
+                    Icon(
+                        imageVector = repeatIcon,
+                        contentDescription = when (repeatMode) {
+                            Player.REPEAT_MODE_ONE -> "Repeat One"
+                            Player.REPEAT_MODE_ALL -> "Repeat All"
+                            else -> "Repeat Off"
+                        },
+                        tint = if (repeatActive) primaryColor else Color.White.copy(alpha = 0.6f),
+                        modifier = Modifier.size(22.dp)
                     )
                 }
 

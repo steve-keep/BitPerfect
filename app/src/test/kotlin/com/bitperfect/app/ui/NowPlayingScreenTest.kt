@@ -133,5 +133,48 @@ class NowPlayingScreenTest {
 
         composeTestRule.onNodeWithTag("now_playing_output_device_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("now_playing_queue_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("now_playing_shuffle_button").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("now_playing_repeat_button").assertIsDisplayed()
+    }
+
+    @Test
+    fun shuffleAndRepeatButtonsHave48dpTouchTargetsAndDelegateToViewModel() {
+        val application = RuntimeEnvironment.getApplication()
+        SettingsManager(application).outputFolderUri = null
+        val fakeFactory = object : PlayerRepository.MediaControllerFactory {
+            override fun build(context: android.content.Context, token: SessionToken) =
+                Futures.immediateFuture(mock(MediaController::class.java))
+        }
+        val playerRepo = PlayerRepository(application, fakeFactory)
+        val mockOutputRepo = fakeOutputRepository(application, playerRepo)
+        val viewModel = AppViewModel(application, playerRepo, mockOutputRepo)
+
+        composeTestRule.setContent {
+            Box(modifier = Modifier.fillMaxSize()) {
+                NowPlayingScreen(
+                    viewModel = viewModel,
+                    enabled = true,
+                    isExternalOutput = false,
+                    onOutputDeviceClick = {},
+                    onCollapse = {}
+                )
+            }
+        }
+
+        val shuffleBtn = composeTestRule.onNodeWithTag("now_playing_shuffle_button")
+        shuffleBtn.assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        shuffleBtn.performClick()
+
+        val repeatBtn = composeTestRule.onNodeWithTag("now_playing_repeat_button")
+        repeatBtn.assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp)
+        repeatBtn.performClick()
+
+        composeTestRule.waitForIdle()
+        io.mockk.coVerify { mockOutputRepo.toggleShuffle() }
+        io.mockk.coVerify { mockOutputRepo.cycleRepeatMode() }
     }
 }

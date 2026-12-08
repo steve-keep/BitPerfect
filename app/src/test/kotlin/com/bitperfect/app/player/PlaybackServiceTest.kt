@@ -561,4 +561,65 @@ class PlaybackServiceTest {
         assertEquals(1, resolved.size)
         assertEquals("701", resolved[0].mediaId)
     }
+
+    @Test
+    fun `applyRoutingState swaps MediaLibrarySession to WiimCastPlayer and restores ExoPlayer on revert`() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val transport = object : com.bitperfect.app.output.WiimOutputController.RemoteHttpTransport {
+            override fun get(url: String, connectTimeoutMs: Int, readTimeoutMs: Int) = 200 to "{}"
+            override fun postSoap(url: String, soapAction: String, envelope: String) = 200 to "<ok/>"
+        }
+        val wifiDevice = com.bitperfect.core.output.OutputDevice.Upnp("u-svc", "Lounge WiiM", "192.168.1.40")
+        val controller = com.bitperfect.app.output.WiimOutputController(context, wifiDevice, transport = transport)
+        val castPlayer = com.bitperfect.app.output.WiimCastPlayer(controller, emptyList())
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+        val sessionField = PlaybackService::class.java.getDeclaredField("mediaLibrarySession")
+        sessionField.isAccessible = true
+        val session = sessionField.get(playbackService) as MediaLibrarySession
+
+        val applyMethod = PlaybackService::class.java.getDeclaredMethod(
+            "applyRoutingState",
+            com.bitperfect.app.output.PlaybackRoutingState::class.java
+        )
+        applyMethod.isAccessible = true
+
+        // 1. Switch session to WiimCastPlayer
+        applyMethod.invoke(
+            playbackService,
+            com.bitperfect.app.output.PlaybackRoutingState(
+                targetDevice = wifiDevice,
+                castPlayer = castPlayer,
+                generation = 1L
+            )
+        )
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        assertEquals(castPlayer, session.player)
+
+        // 2. Revert to ThisPhone paused with snapshot
+        val snapshot = com.bitperfect.core.output.PlaybackSnapshot(
+            tracks = emptyList(),
+            currentIndex = 0,
+            positionMs = 0L,
+            isPlaying = false,
+            shuffleModeEnabled = true,
+            repeatMode = androidx.media3.common.Player.REPEAT_MODE_ALL
+        )
+        applyMethod.invoke(
+            playbackService,
+            com.bitperfect.app.output.PlaybackRoutingState(
+                targetDevice = com.bitperfect.core.output.OutputDevice.ThisPhone,
+                castPlayer = null,
+                useUsbAudioSink = false,
+                pauseOnSwitch = true,
+                snapshot = snapshot,
+                generation = 2L
+            )
+        )
+        org.robolectric.shadows.ShadowLooper.idleMainLooper()
+        org.junit.Assert.assertTrue(session.player is androidx.media3.exoplayer.ExoPlayer)
+        assertEquals(true, session.player.shuffleModeEnabled)
+        assertEquals(androidx.media3.common.Player.REPEAT_MODE_ALL, session.player.repeatMode)
+        assertEquals(false, session.player.playWhenReady)
+    }
 }

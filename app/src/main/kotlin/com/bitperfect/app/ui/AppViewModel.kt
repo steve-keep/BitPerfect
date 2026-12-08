@@ -71,6 +71,9 @@ import org.jaudiotagger.tag.flac.FlacTag
 import org.jaudiotagger.tag.vorbiscomment.VorbisCommentTag
 import com.bitperfect.app.output.OutputRepository
 import com.bitperfect.core.output.OutputDevice
+import com.bitperfect.core.output.SpeakerGroupState
+import com.bitperfect.core.output.SpeakerPreferences
+import com.bitperfect.core.output.UsbDacState
 import com.bitperfect.core.services.DriveOffsetRepository
 import com.bitperfect.app.usb.DriveInfo
 data class TrackListViewState(
@@ -165,25 +168,80 @@ open class AppViewModel(
 
     val activeDevice: StateFlow<OutputDevice> = outputRepository.activeDevice
     val availableDevices: StateFlow<List<OutputDevice>> = outputRepository.availableDevices
+    val connectingDeviceId: StateFlow<String?> = outputRepository.connectingDeviceId
+    val usbDacState: StateFlow<UsbDacState> = outputRepository.usbDacState
+    val isDiscoveringWifi: StateFlow<Boolean> = outputRepository.isDiscoveringWifi
+    val isWiredHeadsetConnected: StateFlow<Boolean> = outputRepository.isWiredHeadsetConnected
+    val speakerPreferences: StateFlow<Map<String, SpeakerPreferences>> = outputRepository.speakerPreferences
+    val speakerGroupState: StateFlow<SpeakerGroupState> = outputRepository.speakerGroupState
+    val outputVolume: StateFlow<Int> = outputRepository.volume
+    val outputSheetError: StateFlow<String?> = outputRepository.sheetErrorMessage
+    val shuffleModeEnabled: StateFlow<Boolean> = outputRepository.shuffleModeEnabled
+    val repeatMode: StateFlow<Int> = outputRepository.repeatMode
 
     private val _showOutputSheet = MutableStateFlow(false)
     val showOutputSheet: StateFlow<Boolean> = _showOutputSheet.asStateFlow()
 
     fun openOutputDeviceSheet() {
-        outputRepository.refreshDevices()
+        outputRepository.clearSheetError()
+        outputRepository.startLiveDiscovery()
         _showOutputSheet.value = true
     }
 
     fun closeOutputDeviceSheet() {
+        outputRepository.stopLiveDiscovery()
+        outputRepository.clearSheetError()
         _showOutputSheet.value = false
     }
 
     fun selectOutputDevice(device: OutputDevice) {
         val tracks = _playingTracks.value
         val index = currentQueueIndex.value
-        outputRepository.switchTo(device, tracks, index)
-        outputRepository.userSelectedDevice = device
-        _showOutputSheet.value = false
+        viewModelScope.launch {
+            val success = outputRepository.switchToAndAwait(device, tracks, index)
+            if (success) {
+                outputRepository.stopLiveDiscovery()
+                _showOutputSheet.value = false
+            }
+        }
+    }
+
+    fun setOutputVolume(volumePercent: Int) {
+        viewModelScope.launch {
+            outputRepository.setVolume(volumePercent)
+        }
+    }
+
+    fun toggleShuffle() {
+        viewModelScope.launch {
+            outputRepository.toggleShuffle()
+        }
+    }
+
+    fun cycleRepeatMode() {
+        viewModelScope.launch {
+            outputRepository.cycleRepeatMode()
+        }
+    }
+
+    fun requestUsbDacPermission() {
+        outputRepository.requestUsbDacPermission()
+    }
+
+    fun setSpeakerCustomName(deviceId: String, customName: String?) {
+        outputRepository.setSpeakerCustomName(deviceId, customName)
+    }
+
+    fun setSpeakerAudioDelayMs(deviceId: String, delayMs: Int) {
+        outputRepository.setSpeakerAudioDelayMs(deviceId, delayMs)
+    }
+
+    fun resetSpeakerPreferences(deviceId: String) {
+        outputRepository.resetSpeakerPreferences(deviceId)
+    }
+
+    fun dismissOutputSheetError() {
+        outputRepository.clearSheetError()
     }
 
 
@@ -311,36 +369,72 @@ open class AppViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val currentQueueIndex: StateFlow<Int> = playerRepository.currentIndex
+    val currentQueueIndex: StateFlow<Int> = outputRepository.currentTrackIndex
         .stateIn(viewModelScope, SharingStarted.Eagerly, 0)
 
-    val currentTrackTitle: StateFlow<String?> = playerRepository.currentTrackTitle
+    val currentTrackTitle: StateFlow<String?> = outputRepository.currentTrackTitle
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    val currentTrackArtist: StateFlow<String?> = playerRepository.currentTrackArtist
+    val currentTrackArtist: StateFlow<String?> = outputRepository.currentTrackArtist
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    val currentAlbumTitle: StateFlow<String?> = playerRepository.currentAlbumTitle
+    val currentAlbumTitle: StateFlow<String?> = outputRepository.currentAlbumTitle
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    private val _trackFormatInfo = MutableStateFlow<String?>(null)
-    val trackFormatInfo: StateFlow<String?> = _trackFormatInfo.asStateFlow()
+    private val _rawTrackFormatInfo = MutableStateFlow<String?>(null)
+    val trackFormatInfo: StateFlow<String?> = combine(
+        _rawTrackFormatInfo,
+        activeDevice
+    ) { raw, device ->
+        if (device is OutputDevice.UsbDac) {
+            if (!raw.isNullOrBlank()) "BIT-PERFECT · $raw" else "BIT-PERFECT · ${device.protocol.name}"
+        } else {
+            raw
+        }
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
     val currentTrack: StateFlow<TrackInfo?> = combine(
         _playingTracks,
-        currentMediaId
-    ) { tracks, mediaId ->
-        if (mediaId != null) tracks.find { it.id.toString() == mediaId } else null
+        currentMediaId,
+        currentQueueIndex,
+        activeDevice
+    ) { tracks, mediaId, queueIdx, device ->
+        if (device is OutputDevice.Upnp) {
+            tracks.getOrNull(queueIdx) ?: mediaId?.let { id -> tracks.find { it.id.toString() == id } }
+        } else {
+            if (mediaId != null) tracks.find { it.id.toString() == mediaId } else null
+        }
     }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
 
-    val currentAlbumArtUri: StateFlow<android.net.Uri?> = playerRepository.currentAlbumArtUri
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    @Suppress("USELESS_ELVIS")
+    private val safeLocalArtUriFlow: kotlinx.coroutines.flow.Flow<android.net.Uri?> =
+        playerRepository.currentAlbumArtUri ?: MutableStateFlow(null)
+
+    val currentAlbumArtUri: StateFlow<android.net.Uri?> = combine(
+        safeLocalArtUriFlow,
+        currentTrack,
+        activeDevice
+    ) { localArtUri, track, device ->
+        if (device is OutputDevice.Upnp && track != null && track.albumId != -1L) {
+            android.content.ContentUris.withAppendedId(
+                android.net.Uri.parse("content://media/external/audio/albumart"),
+                track.albumId
+            )
+        } else {
+            localArtUri ?: track?.takeIf { it.albumId != -1L }?.let {
+                android.content.ContentUris.withAppendedId(
+                    android.net.Uri.parse("content://media/external/audio/albumart"),
+                    it.albumId
+                )
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     init {
         viewModelScope.launch(ioDispatcher) {
             currentTrack.collectLatest { track ->
                 if (track == null || track.dataPath == null) {
-                    _trackFormatInfo.value = null
+                    _rawTrackFormatInfo.value = null
                     return@collectLatest
                 }
 
@@ -375,16 +469,16 @@ open class AppViewModel(
                         if (depthAndRate.isNotEmpty()) formatParts.add(depthAndRate)
 
                         if (formatParts.isNotEmpty()) {
-                            _trackFormatInfo.value = formatParts.joinToString(" | ")
+                            _rawTrackFormatInfo.value = formatParts.joinToString(" | ")
                         } else {
-                            _trackFormatInfo.value = "Unknown Format"
+                            _rawTrackFormatInfo.value = "Unknown Format"
                         }
                     } else {
-                        _trackFormatInfo.value = null
+                        _rawTrackFormatInfo.value = null
                     }
                 } catch (e: Exception) {
                     com.bitperfect.core.utils.AppLogger.e("AppViewModel", "Failed to read audio format: ${e.message}")
-                    _trackFormatInfo.value = "Unknown Format"
+                    _rawTrackFormatInfo.value = "Unknown Format"
                 }
             }
         }
@@ -499,8 +593,14 @@ open class AppViewModel(
         }
 
         viewModelScope.launch {
-            playerRepository.positionMs.collect {
+            outputRepository.positionMs.collect {
                 _positionMs.value = it
+            }
+        }
+
+        viewModelScope.launch {
+            outputRepository.outputError.collect { message ->
+                _uiEvent.emit(message)
             }
         }
 
@@ -1204,66 +1304,81 @@ open class AppViewModel(
     }
 
     fun playNext(track: TrackInfo) {
-        playerRepository.playNext(track)
         viewModelScope.launch {
+            outputRepository.insertNextInQueue(track)
             _uiEvent.emit("Added to play next")
         }
     }
 
     fun addToQueue(track: TrackInfo) {
-        playerRepository.addToQueue(track)
         viewModelScope.launch {
+            outputRepository.appendToQueue(track)
             _uiEvent.emit("Added to queue")
         }
     }
 
     fun playAlbumNext(tracks: List<TrackInfo>) {
         if (tracks.isEmpty()) return
-        playerRepository.playAlbumNext(tracks)
         viewModelScope.launch {
+            outputRepository.insertAlbumNextInQueue(tracks)
             _uiEvent.emit("Added to play next")
         }
     }
 
     fun addAlbumToQueue(tracks: List<TrackInfo>) {
         if (tracks.isEmpty()) return
-        playerRepository.addAlbumToQueue(tracks)
+        viewModelScope.launch {
+            outputRepository.appendAlbumToQueue(tracks)
+        }
     }
 
     fun clearQueue() {
-        playerRepository.clearQueue()
+        if (activeDevice.value !is OutputDevice.Upnp) {
+            playerRepository.clearQueue()
+        }
     }
 
     fun removeQueueItem(index: Int) {
-        playerRepository.removeMediaItem(index)
+        viewModelScope.launch {
+            outputRepository.removeFromQueue(index)
+        }
     }
 
     fun commitQueueItemMove(originalIndex: Int, finalIndex: Int) {
         if (originalIndex == finalIndex) return
-
-        playerRepository.moveMediaItem(originalIndex, finalIndex)
+        viewModelScope.launch {
+            outputRepository.reorderQueue(originalIndex, finalIndex)
+        }
     }
 
     fun togglePlayPause() {
-        playerRepository.togglePlayPause()
+        viewModelScope.launch {
+            outputRepository.togglePlayPause()
+        }
     }
 
     fun seekTo(ms: Long) {
         viewModelScope.launch {
-            playerRepository.seekTo(ms)
+            outputRepository.seekTo(ms)
         }
     }
 
     fun skipNext() {
-        playerRepository.skipNext()
+        viewModelScope.launch {
+            outputRepository.skipNext()
+        }
     }
 
     fun skipPrev() {
-        playerRepository.skipPrev()
+        viewModelScope.launch {
+            outputRepository.skipPrev()
+        }
     }
 
     fun pollPosition() {
-        playerRepository.pollPosition()
+        if (activeDevice.value !is OutputDevice.Upnp) {
+            playerRepository.pollPosition()
+        }
     }
 
     fun shareRipInfo(trackNumber: Int) {

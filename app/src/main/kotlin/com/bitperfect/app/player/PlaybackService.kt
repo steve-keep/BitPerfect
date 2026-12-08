@@ -31,6 +31,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import com.bitperfect.app.output.PlaybackRoutingState
+import com.bitperfect.app.output.WiimCastPlayer
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
@@ -40,6 +42,9 @@ import com.google.common.util.concurrent.ListenableFuture
 class PlaybackService : MediaLibraryService() {
     private var player: ExoPlayer? = null
     private var mediaLibrarySession: MediaLibrarySession? = null
+    private var currentUseUsbAudioSink: Boolean = false
+    private var currentCastPlayer: WiimCastPlayer? = null
+    private var lastAppliedRoutingGeneration: Long = 0L
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
 
     private val libraryRepository: LibraryRepository by lazy { LibraryRepository(this) }
@@ -123,7 +128,7 @@ class PlaybackService : MediaLibraryService() {
         targetPlayer?.addListener(sessionPlayerListener)
     }
 
-    private fun buildExoPlayer(): ExoPlayer {
+    private fun buildExoPlayer(useUsbAudioSink: Boolean = false): ExoPlayer {
         val audioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -138,7 +143,11 @@ class PlaybackService : MediaLibraryService() {
             )
             .build()
 
-        val renderersFactory = DefaultRenderersFactory(this)
+        val renderersFactory = if (useUsbAudioSink) {
+            UsbAudioRenderersFactory(applicationContext ?: this, bitPerfectEnabled = true)
+        } else {
+            DefaultRenderersFactory(this)
+        }
 
         return ExoPlayer.Builder(this, renderersFactory)
             .setAudioAttributes(audioAttributes, true)
@@ -148,6 +157,109 @@ class PlaybackService : MediaLibraryService() {
             .build()
     }
 
+    private fun applyRoutingState(routing: PlaybackRoutingState) {
+        if (routing.generation == 0L || routing.generation == lastAppliedRoutingGeneration) return
+        lastAppliedRoutingGeneration = routing.generation
+
+        val castPlayer = routing.castPlayer
+        if (castPlayer != null) {
+            player?.pause()
+            val prevCast = currentCastPlayer
+            currentCastPlayer = castPlayer
+            mediaLibrarySession?.setPlayer(castPlayer)
+            attachSessionPlayerListener(castPlayer)
+            if (prevCast != null && prevCast !== castPlayer) {
+                prevCast.release()
+            }
+            return
+        }
+
+        val prevCast = currentCastPlayer
+        currentCastPlayer = null
+
+        val exo = player
+        if (exo == null || routing.useUsbAudioSink != currentUseUsbAudioSink) {
+            val oldExo = exo
+            val snapshot = routing.snapshot
+            val app = application as? BitPerfectApplication
+
+            val capturedItems = if (snapshot != null && snapshot.tracks.isNotEmpty() && app != null) {
+                app.playerRepository.buildMediaItems(snapshot.tracks)
+            } else {
+                buildList {
+                    if (oldExo != null) {
+                        for (i in 0 until oldExo.mediaItemCount) {
+                            add(oldExo.getMediaItemAt(i))
+                        }
+                    }
+                }
+            }
+            val targetIndex = when {
+                capturedItems.isEmpty() -> 0
+                snapshot != null && snapshot.tracks.isNotEmpty() -> snapshot.currentIndex.coerceIn(0, capturedItems.lastIndex)
+                oldExo != null -> oldExo.currentMediaItemIndex.coerceIn(0, capturedItems.lastIndex)
+                else -> 0
+            }
+            val targetPosMs = (snapshot?.positionMs ?: oldExo?.currentPosition ?: 0L).coerceAtLeast(0L)
+            val shouldPlay = !routing.pauseOnSwitch && (snapshot?.isPlaying ?: (oldExo?.isPlaying ?: false))
+            val shuffleEnabled = snapshot?.shuffleModeEnabled ?: (oldExo?.shuffleModeEnabled ?: false)
+            val repeatModeValue = snapshot?.repeatMode ?: (oldExo?.repeatMode ?: Player.REPEAT_MODE_OFF)
+
+            val newExo = buildExoPlayer(useUsbAudioSink = routing.useUsbAudioSink)
+            newExo.shuffleModeEnabled = shuffleEnabled
+            newExo.repeatMode = repeatModeValue
+            if (capturedItems.isNotEmpty()) {
+                newExo.setMediaItems(capturedItems, targetIndex, targetPosMs)
+                newExo.prepare()
+                if (shouldPlay) {
+                    newExo.play()
+                } else {
+                    newExo.pause()
+                }
+            }
+
+            player = newExo
+            currentUseUsbAudioSink = routing.useUsbAudioSink
+            mediaLibrarySession?.setPlayer(newExo)
+            attachSessionPlayerListener(newExo)
+            oldExo?.release()
+        } else {
+            mediaLibrarySession?.setPlayer(exo)
+            attachSessionPlayerListener(exo)
+            if (prevCast != null) {
+                val snapshot = routing.snapshot
+                val app = application as? BitPerfectApplication
+                val capturedItems = if (snapshot != null && snapshot.tracks.isNotEmpty() && app != null) {
+                    app.playerRepository.buildMediaItems(snapshot.tracks)
+                } else {
+                    emptyList()
+                }
+                if (snapshot != null) {
+                    exo.shuffleModeEnabled = snapshot.shuffleModeEnabled
+                    exo.repeatMode = snapshot.repeatMode
+                }
+                if (capturedItems.isNotEmpty() && snapshot != null) {
+                    val safeIdx = snapshot.currentIndex.coerceIn(0, capturedItems.lastIndex)
+                    val safePos = snapshot.positionMs.coerceAtLeast(0L)
+                    exo.setMediaItems(capturedItems, safeIdx, safePos)
+                    exo.prepare()
+                    if (!routing.pauseOnSwitch && snapshot.isPlaying) {
+                        exo.play()
+                    } else {
+                        exo.pause()
+                    }
+                } else if (routing.pauseOnSwitch) {
+                    exo.pause()
+                }
+            } else if (routing.pauseOnSwitch) {
+                exo.pause()
+            }
+        }
+
+        if (prevCast != null) {
+            prevCast.release()
+        }
+    }
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
@@ -167,8 +279,9 @@ class PlaybackService : MediaLibraryService() {
         createNotificationChannel()
         setMediaNotificationProvider(DefaultMediaNotificationProvider(this))
 
-        val exoPlayer = buildExoPlayer()
+        val exoPlayer = buildExoPlayer(useUsbAudioSink = false)
         player = exoPlayer
+        currentUseUsbAudioSink = false
 
         val sessionActivityPendingIntent = PendingIntent.getActivity(
             this,
@@ -181,6 +294,18 @@ class PlaybackService : MediaLibraryService() {
             .setSessionActivity(sessionActivityPendingIntent)
             .build()
         attachSessionPlayerListener(exoPlayer)
+
+        val app = application as? BitPerfectApplication
+        if (app != null) {
+            serviceScope.launch {
+                try {
+                    app.outputRepository.routingState.collect { routing ->
+                        applyRoutingState(routing)
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 
 
@@ -596,6 +721,10 @@ class PlaybackService : MediaLibraryService() {
         mediaLibrarySession?.apply {
             release()
             mediaLibrarySession = null
+        }
+        currentCastPlayer?.apply {
+            release()
+            currentCastPlayer = null
         }
         player?.apply {
             release()

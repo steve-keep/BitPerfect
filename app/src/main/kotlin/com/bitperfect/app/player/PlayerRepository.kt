@@ -98,9 +98,23 @@ open class PlayerRepository(
     private val _currentIndex = MutableStateFlow(0)
     open val currentIndex: StateFlow<Int> = _currentIndex.asStateFlow()
 
+    private val _shuffleModeEnabled = MutableStateFlow(false)
+    open val shuffleModeEnabled: StateFlow<Boolean> = _shuffleModeEnabled.asStateFlow()
+
+    private val _repeatMode = MutableStateFlow(Player.REPEAT_MODE_OFF)
+    open val repeatMode: StateFlow<Int> = _repeatMode.asStateFlow()
+
     private val listener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             _isPlaying.value = controller?.isPlaying ?: false
+        }
+
+        override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
+            _shuffleModeEnabled.value = shuffleModeEnabled
+        }
+
+        override fun onRepeatModeChanged(repeatMode: Int) {
+            _repeatMode.value = repeatMode
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -231,6 +245,8 @@ open class PlayerRepository(
                     }
                     _currentTimeline.value = items
                     _currentIndex.value = currentMediaItemIndex
+                    _shuffleModeEnabled.value = shuffleModeEnabled
+                    _repeatMode.value = repeatMode
                 }
 
                 controller = newController
@@ -427,5 +443,114 @@ open class PlayerRepository(
 
     open fun moveMediaItem(currentIndex: Int, newIndex: Int) {
         controller?.moveMediaItem(currentIndex, newIndex)
+    }
+
+    open suspend fun setShuffleModeEnabled(enabled: Boolean) = kotlinx.coroutines.withContext(Dispatchers.Main) {
+        controller?.shuffleModeEnabled = enabled
+        _shuffleModeEnabled.value = enabled
+    }
+
+    open suspend fun toggleShuffle() = kotlinx.coroutines.withContext(Dispatchers.Main) {
+        val next = !(controller?.shuffleModeEnabled ?: _shuffleModeEnabled.value)
+        controller?.shuffleModeEnabled = next
+        _shuffleModeEnabled.value = next
+    }
+
+    open suspend fun setRepeatMode(mode: Int) = kotlinx.coroutines.withContext(Dispatchers.Main) {
+        controller?.repeatMode = mode
+        _repeatMode.value = mode
+    }
+
+    open suspend fun cycleRepeatMode() = kotlinx.coroutines.withContext(Dispatchers.Main) {
+        val current = controller?.repeatMode ?: _repeatMode.value
+        val next = when (current) {
+            Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
+            Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
+            else -> Player.REPEAT_MODE_OFF
+        }
+        controller?.repeatMode = next
+        _repeatMode.value = next
+    }
+
+    open suspend fun captureSnapshot(
+        fallbackTracks: List<TrackInfo> = emptyList(),
+        fallbackIndex: Int = 0
+    ): com.bitperfect.core.output.PlaybackSnapshot = kotlinx.coroutines.withContext(Dispatchers.Main) {
+        val c = controller
+        val timelineItems = _currentTimeline.value
+        val resolvedTracks = if (timelineItems.isNotEmpty()) {
+            timelineItems.map { item ->
+                val id = item.mediaId.toLongOrNull() ?: -1L
+                val fallbackMatch = fallbackTracks.find { it.id == id }
+                fallbackMatch ?: TrackInfo(
+                    id = id,
+                    title = item.mediaMetadata.title?.toString() ?: "Unknown",
+                    artist = item.mediaMetadata.artist?.toString() ?: "Unknown Artist",
+                    albumTitle = item.mediaMetadata.albumTitle?.toString() ?: "Unknown Album",
+                    durationMs = item.mediaMetadata.extras?.getLong("track_duration_ms") ?: 0L,
+                    trackNumber = item.mediaMetadata.trackNumber ?: 0,
+                    filePath = item.mediaMetadata.extras?.getString("track_file_path"),
+                    dataPath = item.mediaMetadata.extras?.getString("track_data_path"),
+                    albumId = item.mediaMetadata.artworkUri?.lastPathSegment?.toLongOrNull() ?: -1L
+                )
+            }
+        } else {
+            fallbackTracks
+        }
+
+        val currentIdx = when {
+            resolvedTracks.isEmpty() -> 0
+            c != null -> c.currentMediaItemIndex.coerceIn(0, resolvedTracks.lastIndex)
+            else -> fallbackIndex.coerceIn(0, resolvedTracks.lastIndex)
+        }
+        val currentPos = (c?.currentPosition ?: _positionMs.value).coerceAtLeast(0L)
+        val playing = c?.isPlaying ?: _isPlaying.value
+        val shuffle = c?.shuffleModeEnabled ?: _shuffleModeEnabled.value
+        val repeat = c?.repeatMode ?: _repeatMode.value
+
+        com.bitperfect.core.output.PlaybackSnapshot(
+            tracks = resolvedTracks,
+            currentIndex = currentIdx,
+            positionMs = currentPos,
+            isPlaying = playing,
+            shuffleModeEnabled = shuffle,
+            repeatMode = repeat
+        )
+    }
+
+    open suspend fun restoreSnapshot(
+        snapshot: com.bitperfect.core.output.PlaybackSnapshot,
+        forcePaused: Boolean = false
+    ) = kotlinx.coroutines.withContext(Dispatchers.Main) {
+        val c = controller ?: return@withContext
+        c.shuffleModeEnabled = snapshot.shuffleModeEnabled
+        c.repeatMode = snapshot.repeatMode
+        _shuffleModeEnabled.value = snapshot.shuffleModeEnabled
+        _repeatMode.value = snapshot.repeatMode
+
+        if (snapshot.tracks.isEmpty()) {
+            if (forcePaused) c.pause()
+            return@withContext
+        }
+
+        val mediaItems = snapshot.tracks.map { trackToMediaItem(it) }
+        val safeIdx = snapshot.currentIndex.coerceIn(0, mediaItems.lastIndex)
+        val safePos = snapshot.positionMs.coerceAtLeast(0L)
+        val shouldPlay = snapshot.isPlaying && !forcePaused
+
+        c.stop()
+        c.setMediaItems(mediaItems, safeIdx, safePos)
+        c.prepare()
+        if (shouldPlay) {
+            c.play()
+        } else {
+            c.pause()
+        }
+        _positionMs.value = safePos
+        _currentIndex.value = safeIdx
+    }
+
+    open fun buildMediaItems(tracks: List<TrackInfo>): List<MediaItem> {
+        return tracks.map { trackToMediaItem(it) }
     }
 }

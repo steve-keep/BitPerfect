@@ -133,6 +133,7 @@ task jacocoTestCoverageVerification(type: JacocoCoverageVerification, dependsOn:
 
 dependencies {
     implementation fileTree(dir: 'libs', include: ['*.aar'])
+    implementation fileTree(dir: '../plugin-usb-dac/libs', include: ['*.aar'])
     implementation 'com.google.mlkit:genai-prompt:1.0.0-beta1'
 
     implementation "sh.calvin.reorderable:reorderable:2.4.0"

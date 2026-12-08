@@ -232,8 +232,16 @@ class MainActivity : ComponentActivity() {
 
             val activeDevice by appViewModel.activeDevice.collectAsState()
             val availableDevices by appViewModel.availableDevices.collectAsState()
+            val connectingDeviceId by appViewModel.connectingDeviceId.collectAsState()
+            val usbDacState by appViewModel.usbDacState.collectAsState()
+            val isDiscoveringWifi by appViewModel.isDiscoveringWifi.collectAsState()
+            val isWiredHeadsetConnected by appViewModel.isWiredHeadsetConnected.collectAsState()
+            val speakerPreferences by appViewModel.speakerPreferences.collectAsState()
+            val outputVolume by appViewModel.outputVolume.collectAsState()
+            val outputSheetError by appViewModel.outputSheetError.collectAsState()
             val showOutputSheet by appViewModel.showOutputSheet.collectAsState()
             val isExternalOutput = activeDevice !is OutputDevice.ThisPhone
+            val activeOutputDisplayName = speakerPreferences[activeDevice.id]?.customName ?: activeDevice.displayName
 
             LaunchedEffect(driveStatus) {
                 if (driveStatus !is DriveStatus.NoDrive && driveStatus !is DriveStatus.NotOptical) {
@@ -651,7 +659,8 @@ class MainActivity : ComponentActivity() {
                                         bottomSheetScaffoldState.bottomSheetState.expand()
                                     }
                                 },
-                                primaryColor = displayColor
+                                primaryColor = displayColor,
+                                activeOutputName = activeOutputDisplayName
                             )
                             }
                         }
@@ -693,7 +702,22 @@ class MainActivity : ComponentActivity() {
                         OutputDeviceSheet(
                             devices = availableDevices,
                             activeDevice = activeDevice,
-                            onDeviceSelected = { appViewModel.selectOutputDevice(it) }
+                            onDeviceSelected = { appViewModel.selectOutputDevice(it) },
+                            connectingDeviceId = connectingDeviceId,
+                            usbDacState = usbDacState,
+                            isDiscoveringWifi = isDiscoveringWifi,
+                            isWiredHeadsetConnected = isWiredHeadsetConnected,
+                            speakerPreferences = speakerPreferences,
+                            volumePercent = outputVolume,
+                            errorMessage = outputSheetError,
+                            onVolumeChange = { appViewModel.setOutputVolume(it) },
+                            onRequestUsbPermission = { appViewModel.requestUsbDacPermission() },
+                            onUpdateSpeakerPreferences = { deviceId, customName, audioDelayMs ->
+                                appViewModel.setSpeakerCustomName(deviceId, customName)
+                                appViewModel.setSpeakerAudioDelayMs(deviceId, audioDelayMs)
+                            },
+                            onResetSpeakerPreferences = { appViewModel.resetSpeakerPreferences(it) },
+                            onDismissError = { appViewModel.dismissOutputSheetError() }
                         )
                     }
                 }
