@@ -45,11 +45,13 @@ class WiimOutputControllerTest {
         friendlyName = "WiiM Pro",
         ipAddress = "192.168.1.50",
         baseUrl = "https://192.168.1.50:443",
+        avTransportControlUrl = "http://192.168.1.50:49152/upnp/control/rendertransport1",
+        renderingControlUrl = "http://192.168.1.50:49152/upnp/control/rendercontrol1",
         supportsLinkPlay = true
     )
 
     @Test
-    fun `takeOver succeeds and honors paused state, position delay offset, shuffle, and repeat`() = runTest {
+    fun `takeOver on WiiM uses UPnP SetAVTransportURI with DIDL res metadata and honors paused state and delay offset`() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val transport = RecordingTransport()
         val controller = WiimOutputController(
@@ -71,19 +73,51 @@ class WiimOutputControllerTest {
         assertTrue(ok)
         assertFalse(controller.isPlaying.value)
         assertEquals(1, controller.currentTrackIndex.value)
-        assertTrue(transport.getUrls.any { it.contains("setPlayerCmd:playlist:") })
-        assertTrue(transport.getUrls.any { it.contains("setPlayerCmd:seek:16") }) // 15s + 1s delay
+        assertTrue(transport.soapActions.any { it.endsWith("#SetAVTransportURI") })
+        assertTrue(transport.soapActions.any { it.endsWith("#SetNextAVTransportURI") })
+        assertTrue(transport.soapActions.any { it.endsWith("#Pause") })
+        assertTrue(transport.soapBodies.any { it.contains("<Target>00:00:16</Target>") }) // 15s + 1s delay
+        assertTrue(transport.soapBodies.any { it.contains("protocolInfo=&quot;http-get:*:audio/flac:*&quot;") })
+        assertTrue(transport.soapBodies.any { it.contains("/track/2.flac") })
         assertTrue(transport.getUrls.any { it.contains("setPlayerCmd:loopmode:3") })
-        assertTrue(transport.getUrls.any { it.contains("setPlayerCmd:pause") })
-        assertTrue(transport.soapActions.any { it.contains("#Seek") })
+        assertFalse(transport.getUrls.any { it.contains("playlist.m3u8") })
 
         controller.release()
     }
 
     @Test
-    fun `takeOver returns false when speaker rejects playlist and keeps state clean`() = runTest {
+    fun `takeOver falls back to LinkPlay direct track url when UPnP SOAP fails`() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val transport = RecordingTransport(getHandler = { -1 to null })
+        val transport = RecordingTransport(
+            getHandler = { 200 to "OK" },
+            postSoapHandler = { _, _, _ -> -1 to null }
+        )
+        val controller = WiimOutputController(
+            context = context,
+            device = linkPlayDevice(),
+            transport = transport
+        )
+
+        val ok = controller.takeOver(
+            tracks = sampleTracks(),
+            startIndex = 0,
+            startPositionMs = 0L,
+            playWhenReady = true
+        )
+
+        assertTrue(ok)
+        assertTrue(transport.getUrls.any { it.contains("setPlayerCmd:play:") && it.contains("track%2F1.flac") })
+        assertFalse(transport.getUrls.any { it.contains("playlist.m3u8") })
+        controller.release()
+    }
+
+    @Test
+    fun `takeOver returns false when both UPnP and LinkPlay fail or return Failed body`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val transport = RecordingTransport(
+            getHandler = { 200 to "Failed" },
+            postSoapHandler = { _, _, _ -> 500 to "SOAP Fault" }
+        )
         val controller = WiimOutputController(
             context = context,
             device = linkPlayDevice(),
@@ -102,9 +136,21 @@ class WiimOutputControllerTest {
     }
 
     @Test
-    fun `controls skipNext skipPrev seekTo setVolume shuffle and repeat send LinkPlay commands`() = runTest {
+    fun `isLinkPlayResponseError rejects Failed unknown command and error payloads`() {
+        assertTrue(WiimOutputController.isLinkPlayResponseError(null))
+        assertTrue(WiimOutputController.isLinkPlayResponseError("   "))
+        assertTrue(WiimOutputController.isLinkPlayResponseError("Failed"))
+        assertTrue(WiimOutputController.isLinkPlayResponseError("unknown command"))
+        assertTrue(WiimOutputController.isLinkPlayResponseError("Error: unsupported"))
+        assertTrue(WiimOutputController.isLinkPlayResponseError("""{"status":"fail"}"""))
+        assertFalse(WiimOutputController.isLinkPlayResponseError("OK"))
+        assertFalse(WiimOutputController.isLinkPlayResponseError("""{"status":"play","vol":"18"}"""))
+    }
+
+    @Test
+    fun `controls skipNext skipPrev seekTo setVolume shuffle and repeat work reliably`() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val transport = RecordingTransport()
+        val transport = RecordingTransport(getHandler = { 200 to "OK" })
         val controller = WiimOutputController(
             context = context,
             device = linkPlayDevice(),
@@ -113,20 +159,22 @@ class WiimOutputControllerTest {
 
         assertTrue(controller.takeOver(sampleTracks(), startIndex = 0, startPositionMs = 0L, playWhenReady = true))
         transport.getUrls.clear()
+        transport.soapActions.clear()
+        transport.soapBodies.clear()
 
         controller.skipNext()
         assertEquals(1, controller.currentTrackIndex.value)
         assertEquals("Track Two", controller.currentTitle.value)
-        assertTrue(transport.getUrls.any { it.endsWith("setPlayerCmd:next") })
+        assertTrue(transport.soapBodies.any { it.contains("/track/2.flac") })
 
         controller.skipPrev()
         assertEquals(0, controller.currentTrackIndex.value)
         assertEquals("Track One", controller.currentTitle.value)
-        assertTrue(transport.getUrls.any { it.endsWith("setPlayerCmd:prev") })
+        assertTrue(transport.soapBodies.any { it.contains("/track/1.flac") })
 
         controller.seekTo(42_500L)
         assertEquals(42_500L, controller.getPositionMs())
-        assertTrue(transport.getUrls.any { it.endsWith("setPlayerCmd:seek:42") })
+        assertTrue(transport.soapBodies.any { it.contains("<Target>00:00:42</Target>") })
 
         controller.setVolume(135)
         assertEquals(100, controller.volume.value)
@@ -137,13 +185,15 @@ class WiimOutputControllerTest {
 
         controller.release()
         // Idempotent second release does not throw or send duplicate stop
-        val before = transport.getUrls.size
+        val beforeSoap = transport.soapActions.size
+        val beforeGet = transport.getUrls.size
         controller.release()
-        assertEquals(before, transport.getUrls.size)
+        assertEquals(beforeSoap, transport.soapActions.size)
+        assertEquals(beforeGet, transport.getUrls.size)
     }
 
     @Test
-    fun `pollOnce decodes hex metadata normalizes microsecond curpos and detects connection loss`() {
+    fun `pollOnce decodes hex metadata normalizes microsecond curpos and preserves queue index when WiiM reports plicurr 0`() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
         val titleHex = "4D6F76696573" // "Movies"
         val artistHex = "416C69656E20416E74204661726D" // "Alien Ant Farm"
@@ -152,7 +202,7 @@ class WiimOutputControllerTest {
               "status": "play",
               "curpos": "45000000",
               "vol": "72",
-              "plicurr": "1",
+              "plicurr": "0",
               "Title": "$titleHex",
               "Artist": "$artistHex"
             }
@@ -167,10 +217,13 @@ class WiimOutputControllerTest {
             transport = transport
         )
 
+        // Start playback at track index 1 in single-URI mode
+        assertTrue(controller.takeOver(sampleTracks(), startIndex = 1, startPositionMs = 0L, playWhenReady = true))
         assertTrue(controller.pollOnce())
         assertTrue(controller.isPlaying.value)
         assertEquals(45_000L, controller.positionMs.value)
         assertEquals(72, controller.volume.value)
+        // plicurr="0" in single-URI mode must NOT clobber track index 1
         assertEquals(1, controller.currentTrackIndex.value)
         assertEquals("Movies", controller.currentTitle.value)
         assertEquals("Alien Ant Farm", controller.currentArtist.value)
@@ -178,6 +231,7 @@ class WiimOutputControllerTest {
         // Sub-threshold ms curpos stays untouched
         assertEquals(12_345L, WiimOutputController.normalizeCurposMs(12_345L))
         assertEquals(0, lostCount)
+        controller.release()
     }
 
     @Test
@@ -199,6 +253,7 @@ class WiimOutputControllerTest {
         assertTrue(transport.soapActions.any { it.endsWith("#Seek") })
         assertTrue(transport.soapBodies.any { it.contains("<Target>00:01:05</Target>") })
         assertTrue(transport.soapBodies.any { it.contains("DIDL-Lite") })
+        assertTrue(transport.soapBodies.any { it.contains("protocolInfo=&quot;http-get:*:audio/flac:*&quot;") })
 
         controller.setVolume(40)
         assertTrue(transport.soapActions.any { it.endsWith("#SetVolume") })

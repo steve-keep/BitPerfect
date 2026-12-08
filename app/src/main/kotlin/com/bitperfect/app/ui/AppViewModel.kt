@@ -244,6 +244,37 @@ open class AppViewModel(
         outputRepository.clearSheetError()
     }
 
+    open fun buildPlaybackDiagnosticReport(): String {
+        val app = getApplication<Application>()
+        return com.bitperfect.app.output.PlaybackDiagnostics.buildReport(
+            context = app,
+            activeDevice = activeDevice.value,
+            availableDevices = availableDevices.value,
+            usbDacState = usbDacState.value,
+            isDiscoveringWifi = isDiscoveringWifi.value,
+            isWiredHeadsetConnected = isWiredHeadsetConnected.value,
+            isPlaying = isPlaying.value,
+            positionMs = _positionMs.value,
+            volumePercent = outputVolume.value,
+            currentQueueIndex = currentQueueIndex.value,
+            queueTracks = _playingTracks.value
+        )
+    }
+
+    open fun sharePlaybackLogs() {
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                val app = getApplication<Application>()
+                val report = buildPlaybackDiagnosticReport()
+                val intent = com.bitperfect.app.output.PlaybackDiagnostics.createShareIntent(app, report)
+                _shareIntent.emit(intent)
+            } catch (e: Exception) {
+                com.bitperfect.core.utils.AppLogger.e("AppViewModel", "Failed exporting playback logs: ${e.message}", e)
+                _uiEvent.emit("Failed preparing playback log: ${e.message ?: "Unknown error"}")
+            }
+        }
+    }
+
 
     open val driveStatus: StateFlow<DriveStatus> = DeviceStateManager.driveStatus
 

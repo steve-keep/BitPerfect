@@ -189,7 +189,8 @@ class MainActivity : ComponentActivity() {
 
             LaunchedEffect(Unit) {
                 appViewModel.shareIntent.collect { intent ->
-                    startActivity(Intent.createChooser(intent, "Share rip info"))
+                    val title = intent.getStringExtra(Intent.EXTRA_SUBJECT) ?: "Share rip info"
+                    startActivity(Intent.createChooser(intent, title))
                 }
             }
 
@@ -717,7 +718,8 @@ class MainActivity : ComponentActivity() {
                                 appViewModel.setSpeakerAudioDelayMs(deviceId, audioDelayMs)
                             },
                             onResetSpeakerPreferences = { appViewModel.resetSpeakerPreferences(it) },
-                            onDismissError = { appViewModel.dismissOutputSheetError() }
+                            onDismissError = { appViewModel.dismissOutputSheetError() },
+                            onShareLogs = { appViewModel.sharePlaybackLogs() }
                         )
                     }
                 }

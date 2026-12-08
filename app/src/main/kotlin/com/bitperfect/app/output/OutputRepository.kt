@@ -354,11 +354,13 @@ open class OutputRepository(
 
     open suspend fun takeOverAndPlay(tracks: List<TrackInfo>, startIndex: Int) {
         val controller = _activeController.value
+        val active = _activeDevice.value
+        AppLogger.i(TAG, "takeOverAndPlay device='${active.displayName}' controller=${controller != null} tracks=${tracks.size} startIndex=$startIndex")
         if (controller != null) {
             val shuffle = _activeController.value?.shuffleModeEnabled?.value ?: shuffleModeEnabled.value
             val repeat = _activeController.value?.repeatMode?.value ?: repeatMode.value
             activeCastPlayer?.syncPlaylist(playerRepository.buildMediaItems(tracks))
-            controller.takeOver(
+            val ok = controller.takeOver(
                 tracks = tracks,
                 startIndex = startIndex,
                 startPositionMs = 0L,
@@ -366,6 +368,12 @@ open class OutputRepository(
                 shuffleModeEnabled = shuffle,
                 repeatMode = repeat
             )
+            AppLogger.i(TAG, "takeOverAndPlay remote takeOver ok=$ok")
+            if (!ok) {
+                val errMsg = "Couldn't play on ${resolveDisplayName(active)}"
+                _sheetErrorMessage.value = errMsg
+                _outputError.tryEmit(errMsg)
+            }
         } else {
             playerRepository.playTrack(tracks, startIndex)
         }
@@ -577,8 +585,10 @@ open class OutputRepository(
         }
 
         _connectingDeviceId.value = target.id
+        AppLogger.i(TAG, "switchToAndAwait: '${previousDevice.displayName}' -> '${target.displayName}' (id=${target.id}) tracks=${currentTracks.size} index=$currentIndex")
         try {
             val snapshot = captureCurrentSnapshot(currentTracks, currentIndex)
+            AppLogger.d(TAG, "Captured hand-off snapshot: tracks=${snapshot.tracks.size} idx=${snapshot.currentIndex} pos=${snapshot.positionMs}ms playing=${snapshot.isPlaying}")
 
             when (target) {
                 is OutputDevice.Upnp -> {
@@ -602,6 +612,7 @@ open class OutputRepository(
                         false
                     }
 
+                    AppLogger.i(TAG, "switchToAndAwait Upnp '${target.displayName}' -> connected=$connected")
                     if (!connected) {
                         try {
                             newController.release()
@@ -712,10 +723,12 @@ open class OutputRepository(
     }
 
     open fun handleExternalDisconnect(disconnected: OutputDevice) {
+        AppLogger.w(TAG, "handleExternalDisconnect for '${disconnected.displayName}' (id=${disconnected.id})")
         scope.launch(Dispatchers.Main) {
             switchMutex.withLock {
                 val active = _activeDevice.value
                 if (active.id != disconnected.id) {
+                    AppLogger.d(TAG, "Ignoring stale disconnect for ${disconnected.id}; active is ${active.id}")
                     refreshDevices()
                     return@withLock
                 }

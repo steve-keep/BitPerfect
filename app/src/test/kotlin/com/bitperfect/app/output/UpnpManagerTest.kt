@@ -47,6 +47,32 @@ class UpnpManagerTest {
     }
 
     @Test
+    fun `mergeDeviceJson preserves AVTransport control URLs from UPnP fallback XML`() {
+        val fallback = com.bitperfect.core.output.OutputDevice.Upnp(
+            udn = "xml-udn",
+            friendlyName = "XML Name",
+            ipAddress = "192.168.1.60",
+            baseUrl = "http://192.168.1.60:49152",
+            avTransportControlUrl = "http://192.168.1.60:49152/upnp/control/AVTransport1",
+            renderingControlUrl = "http://192.168.1.60:49152/upnp/control/RenderingControl1",
+            modelName = "WiiM Amp",
+            supportsLinkPlay = false
+        )
+        val merged = UpnpManager.mergeDeviceJson(
+            ip = "192.168.1.60",
+            baseUrl = "https://192.168.1.60:443",
+            playerStatusJson = JSONObject().put("DeviceName", "Living Room"),
+            statusJson = null,
+            upnpFallback = fallback
+        )!!
+
+        assertEquals("http://192.168.1.60:49152/upnp/control/AVTransport1", merged.avTransportControlUrl)
+        assertEquals("http://192.168.1.60:49152/upnp/control/RenderingControl1", merged.renderingControlUrl)
+        assertEquals("xml-udn", merged.udn)
+        assertEquals("WiiM Amp", merged.modelName)
+    }
+
+    @Test
     fun `parseUpnpDescriptionXml extracts AVTransport and RenderingControl endpoints`() {
         val xml = """
             <?xml version="1.0"?>

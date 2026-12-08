@@ -57,4 +57,7 @@
     <string name="speaker_prefs_save">Save</string>
     <string name="speaker_prefs_reset">Reset</string>
     <string name="speaker_prefs_cancel">Cancel</string>
+    <string name="share_playback_log_title">Share Playback Log</string>
+    <string name="share_playback_log_subtitle">Export Wi-Fi &amp; audio output diagnostics (%1$d entries)</string>
+    <string name="share_playback_log_button">Share Playback Log</string>
 </resources>

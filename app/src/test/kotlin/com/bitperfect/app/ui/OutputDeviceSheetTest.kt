@@ -141,4 +141,20 @@ class OutputDeviceSheetTest {
         assertEquals("Studio Desk", savedName)
         assertEquals(0, savedDelay)
     }
+
+    @Test
+    fun sharePlaybackLogButtonInvokesCallbackWhenProvided() {
+        var shareClicked = false
+        composeTestRule.setContent {
+            OutputDeviceSheet(
+                devices = listOf(OutputDevice.ThisPhone),
+                activeDevice = OutputDevice.ThisPhone,
+                onDeviceSelected = {},
+                onShareLogs = { shareClicked = true }
+            )
+        }
+
+        composeTestRule.onNode(hasTestTag("share_playback_log_button")).performClick()
+        assertEquals(true, shareClicked)
+    }
 }

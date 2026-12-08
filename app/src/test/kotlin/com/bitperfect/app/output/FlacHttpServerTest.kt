@@ -126,4 +126,19 @@ class FlacHttpServerTest {
         server.removeTrack(0)
         assertEquals(listOf(track1), server.getTracksSnapshot())
     }
+
+    @Test
+    fun `serves m3u playlist and handles HEAD track requests cleanly`() {
+        val port = server.listeningPort
+        val m3uConn = URL("http://127.0.0.1:$port/playlist.m3u").openConnection() as HttpURLConnection
+        assertEquals(200, m3uConn.responseCode)
+        assertTrue(m3uConn.contentType.contains("audio/x-mpegurl"))
+        assertTrue(m3uConn.inputStream.bufferedReader().readText().contains("/track/101.flac"))
+
+        val headConn = (URL("http://127.0.0.1:$port/track/101.flac").openConnection() as HttpURLConnection).apply {
+            requestMethod = "HEAD"
+        }
+        assertEquals(200, headConn.responseCode)
+        assertEquals(16, headConn.contentLength)
+    }
 }

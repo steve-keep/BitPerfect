@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -27,6 +28,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.SpeakerGroup
 import androidx.compose.material.icons.filled.Tune
@@ -56,9 +58,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.bitperfect.app.R
 import com.bitperfect.app.ui.theme.VerificationGreen
 import com.bitperfect.core.output.OutputCategory
 import com.bitperfect.core.output.OutputDevice
@@ -84,7 +88,8 @@ fun OutputDeviceSheet(
     onRequestUsbPermission: (() -> Unit)? = null,
     onUpdateSpeakerPreferences: ((deviceId: String, customName: String?, audioDelayMs: Int) -> Unit)? = null,
     onResetSpeakerPreferences: ((deviceId: String) -> Unit)? = null,
-    onDismissError: (() -> Unit)? = null
+    onDismissError: (() -> Unit)? = null,
+    onShareLogs: (() -> Unit)? = null
 ) {
     var editingDevice by remember { mutableStateOf<OutputDevice?>(null) }
 
@@ -388,6 +393,42 @@ fun OutputDeviceSheet(
                         text = "${sliderValue.roundToInt()}%",
                         style = MaterialTheme.typography.labelMedium,
                         color = Color.White.copy(alpha = 0.75f)
+                    )
+                }
+            }
+        }
+
+        if (onShareLogs != null) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Surface(
+                color = Color(0xFF1A1A1A),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .defaultMinSize(minHeight = 48.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(onClick = onShareLogs)
+                    .testTag("share_playback_log_button")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Share,
+                        contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.78f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.share_playback_log_button),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White.copy(alpha = 0.85f)
                     )
                 }
             }

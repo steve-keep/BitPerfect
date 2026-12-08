@@ -52,7 +52,8 @@ open class UpnpManager(
             ip: String,
             baseUrl: String,
             playerStatusJson: JSONObject?,
-            statusJson: JSONObject?
+            statusJson: JSONObject?,
+            upnpFallback: OutputDevice.Upnp? = null
         ): OutputDevice.Upnp? {
             if (playerStatusJson == null && statusJson == null) return null
 
@@ -60,22 +61,24 @@ open class UpnpManager(
                 ?: statusJson?.optString("device_name")?.takeIf { it.isNotBlank() }
             val playerName = playerStatusJson?.optString("DeviceName")?.takeIf { it.isNotBlank() }
                 ?: playerStatusJson?.optString("device_name")?.takeIf { it.isNotBlank() }
-            val friendlyName = statusName ?: playerName ?: "WiiM @ $ip"
+            val friendlyName = statusName ?: playerName ?: upnpFallback?.friendlyName ?: "WiiM @ $ip"
 
             val udn = statusJson?.optString("uuid")?.takeIf { it.isNotBlank() }
                 ?: playerStatusJson?.optString("uuid")?.takeIf { it.isNotBlank() }
+                ?: upnpFallback?.udn
                 ?: ip
 
             val modelName = statusJson?.optString("hardware")?.takeIf { it.isNotBlank() }
                 ?: statusJson?.optString("project")?.takeIf { it.isNotBlank() }
+                ?: upnpFallback?.modelName
 
             return OutputDevice.Upnp(
                 udn = udn,
                 friendlyName = friendlyName,
                 ipAddress = ip,
                 baseUrl = baseUrl,
-                avTransportControlUrl = "http://$ip:49152/upnp/control/rendertransport1",
-                renderingControlUrl = "http://$ip:49152/upnp/control/rendercontrol1",
+                avTransportControlUrl = upnpFallback?.avTransportControlUrl ?: "http://$ip:49152/upnp/control/rendertransport1",
+                renderingControlUrl = upnpFallback?.renderingControlUrl ?: "http://$ip:49152/upnp/control/rendercontrol1",
                 modelName = modelName,
                 supportsLinkPlay = true
             )
@@ -244,16 +247,22 @@ open class UpnpManager(
                 reuseAddress = true
             }
 
-            findWifiNetworkInterface()?.let { iface ->
+            val iface = findWifiNetworkInterface()
+            if (iface != null) {
                 try {
                     socket.networkInterface = iface
-                } catch (_: Exception) {
+                    AppLogger.d(TAG, "SSDP M-SEARCH bound to interface ${iface.name}")
+                } catch (e: Exception) {
+                    AppLogger.w(TAG, "Failed binding SSDP socket to ${iface.name}: ${e.message}")
                 }
+            } else {
+                AppLogger.w(TAG, "No Wi-Fi multicast interface found for SSDP M-SEARCH")
             }
 
             val group = InetAddress.getByName(SSDP_ADDRESS)
             val requestPacket = DatagramPacket(M_SEARCH_PAYLOAD, M_SEARCH_PAYLOAD.size, group, SSDP_PORT)
             socket.send(requestPacket)
+            AppLogger.d(TAG, "Sent SSDP M-SEARCH to $SSDP_ADDRESS:$SSDP_PORT")
 
             val deadline = System.currentTimeMillis() + DISCOVERY_WINDOW_MS
             val recvBuf = ByteArray(4096)
@@ -273,8 +282,15 @@ open class UpnpManager(
                     } ?: packet.address?.hostAddress
 
                     if (!ip.isNullOrBlank() && seenIps.add(ip)) {
+                        AppLogger.d(TAG, "SSDP response from $ip, LOCATION=$location")
                         val device = probeDevice(ip, location)
                         if (device != null) {
+                            AppLogger.i(
+                                TAG,
+                                "Discovered speaker: '${device.friendlyName}' ip=${device.ipAddress} " +
+                                    "linkPlay=${device.supportsLinkPlay} base=${device.baseUrl} " +
+                                    "avTransport=${device.avTransportControlUrl}"
+                            )
                             discovered[device.id] = device
                             // Push immediately so UI updates live as speakers answer!
                             val currentList = LinkedHashMap<String, OutputDevice.Upnp>()
@@ -283,6 +299,8 @@ open class UpnpManager(
                             }
                             currentList[device.id] = device
                             _devices.value = currentList.values.toList()
+                        } else {
+                            AppLogger.d(TAG, "SSDP responder $ip did not yield usable AVTransport/LinkPlay device")
                         }
                     }
                 } catch (_: java.net.SocketTimeoutException) {
@@ -320,6 +338,26 @@ open class UpnpManager(
     }
 
     private fun probeDevice(ip: String, locationUrl: String?): OutputDevice.Upnp? {
+        // Parse UPnP description XML first so real AVTransport/RenderingControl control URLs
+        // are preserved even when the speaker also answers LinkPlay HTTP API probes.
+        val upnpFallback: OutputDevice.Upnp? = if (!locationUrl.isNullOrBlank()) {
+            val xml = fetchText(locationUrl)
+            if (xml != null) {
+                parseUpnpDescriptionXml(locationUrl, xml).also { parsed ->
+                    if (parsed != null) {
+                        AppLogger.d(TAG, "Parsed UPnP XML for $ip: avTransport=${parsed.avTransportControlUrl}")
+                    } else {
+                        AppLogger.d(TAG, "UPnP XML at $locationUrl had no AVTransport service")
+                    }
+                }
+            } else {
+                AppLogger.d(TAG, "Failed fetching UPnP XML at $locationUrl")
+                null
+            }
+        } else {
+            null
+        }
+
         // Prefer LinkPlay HTTPS 443 -> HTTPS 4443 -> HTTP 80
         val candidates = listOf(
             "https://$ip:443",
@@ -329,20 +367,13 @@ open class UpnpManager(
         for (baseUrl in candidates) {
             val playerStatus = fetchJson("$baseUrl/httpapi.asp?command=getPlayerStatusEx")
             val status = fetchJson("$baseUrl/httpapi.asp?command=getStatusEx")
-            val merged = mergeDeviceJson(ip, baseUrl, playerStatus, status)
+            val merged = mergeDeviceJson(ip, baseUrl, playerStatus, status, upnpFallback)
             if (merged != null) {
                 return merged
             }
         }
 
-        // Generic UPnP / DLNA MediaRenderer fallback
-        if (!locationUrl.isNullOrBlank()) {
-            val xml = fetchText(locationUrl)
-            if (xml != null) {
-                return parseUpnpDescriptionXml(locationUrl, xml)
-            }
-        }
-        return null
+        return upnpFallback
     }
 
     private fun fetchJson(url: String): JSONObject? {
@@ -359,12 +390,15 @@ open class UpnpManager(
         var conn: java.net.HttpURLConnection? = null
         return try {
             conn = SslUtils.openConnection(url, connectTimeoutMs = 1200, readTimeoutMs = 1500)
-            if (conn.responseCode in 200..299) {
+            val code = conn.responseCode
+            if (code in 200..299) {
                 conn.inputStream.bufferedReader().use { it.readText() }
             } else {
+                AppLogger.d(TAG, "Probe HTTP $code from $url")
                 null
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLogger.d(TAG, "Probe failed for $url: ${e.javaClass.simpleName}: ${e.message}")
             null
         } finally {
             conn?.disconnect()

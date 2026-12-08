@@ -304,4 +304,32 @@ class SettingsScreenTest {
         org.junit.Assert.assertEquals(0, profileRepo.getProfileCount())
         composeTestRule.onNodeWithText("No cached drive profiles saved").assertIsDisplayed()
     }
+
+    @Test
+    fun verifySharePlaybackLogRowInvokesViewModel() {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val mockViewModel = org.mockito.Mockito.mock(AppViewModel::class.java)
+        org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(
+            kotlinx.coroutines.flow.MutableStateFlow(com.bitperfect.app.usb.DriveStatus.NoDrive)
+        )
+        org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.discMetadata).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+
+        composeTestRule.setContent {
+            SettingsScreen(
+                settingsManager = SettingsManager(application),
+                driveOffsetRepository = DriveOffsetRepository(application),
+                viewModel = mockViewModel,
+                onCalibrateOffsetClick = {}
+            )
+        }
+
+        composeTestRule.onNodeWithTag("settings_list")
+            .performScrollToNode(hasTestTag("share_playback_log_row"))
+        val row = composeTestRule.onNode(hasTestTag("share_playback_log_row"))
+        row.assertIsDisplayed()
+        row.performClick()
+
+        org.mockito.Mockito.verify(mockViewModel).sharePlaybackLogs()
+    }
 }

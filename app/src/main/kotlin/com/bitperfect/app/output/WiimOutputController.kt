@@ -1,7 +1,10 @@
 package com.bitperfect.app.output
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
+import android.os.Build
 import androidx.media3.common.Player
 import com.bitperfect.core.output.OutputDevice
 import com.bitperfect.core.output.TrackInfo
@@ -51,10 +54,16 @@ open class WiimOutputController(
                 val body = if (code in 200..299) {
                     conn.inputStream.bufferedReader().use { it.readText() }
                 } else {
+                    val err = runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }
+                        .getOrNull()
+                        ?.replace("\n", " ")
+                        ?.take(256)
+                    AppLogger.w(TAG, "HTTP GET $url -> HTTP $code err=${err ?: "<empty>"}")
                     null
                 }
                 code to body
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                AppLogger.w(TAG, "HTTP GET $url exception: ${e.javaClass.simpleName}: ${e.message}")
                 -1 to null
             } finally {
                 conn?.disconnect()
@@ -74,10 +83,16 @@ open class WiimOutputController(
                 val body = if (code in 200..299) {
                     conn.inputStream.bufferedReader().use { it.readText() }
                 } else {
+                    val err = runCatching { conn.errorStream?.bufferedReader()?.use { it.readText() } }
+                        .getOrNull()
+                        ?.replace("\n", " ")
+                        ?.take(400)
+                    AppLogger.w(TAG, "SOAP $soapAction url=$url -> HTTP $code fault=${err ?: "<empty>"}")
                     null
                 }
                 code to body
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                AppLogger.w(TAG, "SOAP $soapAction url=$url exception: ${e.javaClass.simpleName}: ${e.message}")
                 -1 to null
             } finally {
                 conn?.disconnect()
@@ -117,6 +132,28 @@ open class WiimOutputController(
             }
         }
 
+        internal fun isLinkPlayResponseError(body: String?): Boolean {
+            val trimmed = body?.trim().orEmpty()
+            if (trimmed.isEmpty()) return true
+            val lower = trimmed.lowercase()
+            if (lower == "failed" || lower.startsWith("failed") ||
+                lower == "unknown command" || lower.startsWith("unknown command") ||
+                lower == "error" || lower.startsWith("error:") || lower.startsWith("error ")
+            ) {
+                return true
+            }
+            if (trimmed.startsWith("{")) {
+                return try {
+                    val obj = JSONObject(trimmed)
+                    val st = obj.optString("status").lowercase()
+                    st == "fail" || st == "failed" || st == "error"
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            return false
+        }
+
         /**
          * LinkPlay loopmode values:
          * 0 = normal sequence, 1 = loop all, 2 = repeat one, 3 = shuffle + loop, 4 = shuffle
@@ -138,6 +175,16 @@ open class WiimOutputController(
             val s = totalSeconds % 60L
             return String.format("%02d:%02d:%02d", h, m, s)
         }
+
+        internal fun formatDidlDuration(ms: Long): String {
+            val clamped = ms.coerceAtLeast(0L)
+            val totalSeconds = clamped / 1000L
+            val h = totalSeconds / 3600L
+            val m = (totalSeconds % 3600L) / 60L
+            val s = totalSeconds % 60L
+            val millis = clamped % 1000L
+            return String.format("%02d:%02d:%02d.%03d", h, m, s, millis)
+        }
     }
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -151,6 +198,15 @@ open class WiimOutputController(
 
     @Volatile
     private var connectionLostNotified = false
+
+    @Volatile
+    private var usingSingleUriMode = false
+
+    @Volatile
+    private var observedRemotePlayingForCurrentTrack = false
+
+    @Volatile
+    private var lastLoggedTransportState: String? = null
 
     private val _tracks = MutableStateFlow<List<TrackInfo>>(emptyList())
     val tracks: StateFlow<List<TrackInfo>> = _tracks.asStateFlow()
@@ -218,6 +274,7 @@ open class WiimOutputController(
         // Probe reachability when no tracks are loaded yet
         if (tracks.isEmpty()) {
             val reachable = withContext(Dispatchers.IO) { probeReachable() }
+            AppLogger.i(TAG, "takeOver(empty queue) probe '${device.friendlyName}' -> reachable=$reachable")
             if (!reachable) return false
             _isPlaying.value = false
             startPolling()
@@ -228,101 +285,50 @@ open class WiimOutputController(
             try {
                 httpServer?.stop()
                 localHostIp = getWifiIpAddress()
+                if (localHostIp == "127.0.0.1") {
+                    AppLogger.w(
+                        TAG,
+                        "Wi-Fi IP resolved to 127.0.0.1; speaker ${device.ipAddress} may not reach HTTP stream"
+                    )
+                }
                 val srv = FlacHttpServer(context, tracks) { localHostIp }
                 val port = srv.start(0)
                 if (port <= 0) {
+                    AppLogger.e(TAG, "Failed starting FlacHttpServer (port=$port)")
                     srv.stop()
                     return@withContext false
                 }
                 httpServer = srv
 
-                val commandSuccess = if (device.supportsLinkPlay) {
-                    val playlistUrl = "http://$localHostIp:$port/playlist.m3u8"
-                    val encoded = URLEncoder.encode(playlistUrl, "UTF-8")
-                    val loaded = sendLinkPlayCommand("setPlayerCmd:playlist:$encoded")
-                    if (!loaded) {
-                        false
-                    } else {
-                        if (safeIndex > 0) {
-                            sendSoapAction(
-                                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                                controlUrl = device.avTransportControlUrl,
-                                action = "Seek",
-                                body = """
-                                    <InstanceID>0</InstanceID>
-                                    <Unit>TRACK_NR</Unit>
-                                    <Target>${safeIndex + 1}</Target>
-                                """.trimIndent()
-                            )
-                        }
-                        if (compensatedStartMs > 0L) {
-                            sendLinkPlayCommand("setPlayerCmd:seek:${compensatedStartMs / 1000L}")
-                        }
-                        sendLinkPlayCommand(
-                            "setPlayerCmd:loopmode:${toLinkPlayLoopMode(shuffleModeEnabled, repeatMode)}"
-                        )
-                        if (!playWhenReady) {
-                            sendLinkPlayCommand("setPlayerCmd:pause")
-                        }
-                        true
-                    }
-                } else {
-                    val track = tracks[safeIndex]
-                    val trackUrl = "http://$localHostIp:$port/track/${track.id}.flac"
-                    val didl = buildDidlMetadata(track, localHostIp, port)
-                    val setUriOk = sendSoapAction(
-                        serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                        controlUrl = device.avTransportControlUrl,
-                        action = "SetAVTransportURI",
-                        body = """
-                            <InstanceID>0</InstanceID>
-                            <CurrentURI>${escapeXml(trackUrl)}</CurrentURI>
-                            <CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>
-                        """.trimIndent()
+                AppLogger.i(
+                    TAG,
+                    "takeOver target='${device.friendlyName}' ip=${device.ipAddress} linkPlay=${device.supportsLinkPlay} " +
+                        "avTransport=${device.avTransportControlUrl} host=$localHostIp:$port " +
+                        "tracks=${tracks.size} startIndex=$safeIndex startMs=$compensatedStartMs playWhenReady=$playWhenReady"
+                )
+
+                val commandSuccess = startPlaybackAtIndex(
+                    tracks = tracks,
+                    index = safeIndex,
+                    startPositionMs = compensatedStartMs,
+                    playWhenReady = playWhenReady
+                )
+
+                if (commandSuccess && device.supportsLinkPlay) {
+                    sendLinkPlayCommand(
+                        "setPlayerCmd:loopmode:${toLinkPlayLoopMode(shuffleModeEnabled, repeatMode)}"
                     )
-                    if (!setUriOk) {
-                        false
-                    } else {
-                        if (playWhenReady) {
-                            sendSoapAction(
-                                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                                controlUrl = device.avTransportControlUrl,
-                                action = "Play",
-                                body = "<InstanceID>0</InstanceID><Speed>1</Speed>"
-                            )
-                        }
-                        if (compensatedStartMs > 0L) {
-                            sendSoapAction(
-                                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                                controlUrl = device.avTransportControlUrl,
-                                action = "Seek",
-                                body = """
-                                    <InstanceID>0</InstanceID>
-                                    <Unit>REL_TIME</Unit>
-                                    <Target>${formatHhMmSs(compensatedStartMs)}</Target>
-                                """.trimIndent()
-                            )
-                        }
-                        if (!playWhenReady) {
-                            sendSoapAction(
-                                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                                controlUrl = device.avTransportControlUrl,
-                                action = "Pause",
-                                body = "<InstanceID>0</InstanceID>"
-                            )
-                        }
-                        true
-                    }
                 }
 
                 if (!commandSuccess) {
+                    AppLogger.w(TAG, "takeOver failed to start playback on '${device.friendlyName}'")
                     srv.stop()
                     httpServer = null
                     return@withContext false
                 }
                 true
             } catch (e: Exception) {
-                AppLogger.w(TAG, "takeOver failed: ${e.message}")
+                AppLogger.e(TAG, "takeOver threw exception for '${device.friendlyName}': ${e.message}", e)
                 httpServer?.stop()
                 httpServer = null
                 false
@@ -336,6 +342,125 @@ open class WiimOutputController(
         _isPlaying.value = playWhenReady
         startPolling()
         return true
+    }
+
+    private fun startPlaybackAtIndex(
+        tracks: List<TrackInfo>,
+        index: Int,
+        startPositionMs: Long,
+        playWhenReady: Boolean
+    ): Boolean {
+        val srv = httpServer ?: return false
+        val port = srv.listeningPort
+        if (port <= 0) return false
+        val track = tracks.getOrNull(index) ?: return false
+
+        val trackUrl = "http://$localHostIp:$port/track/${track.id}.flac"
+        val didl = buildDidlMetadata(track, localHostIp, port, trackUrl)
+        observedRemotePlayingForCurrentTrack = false
+        usingSingleUriMode = true
+        lastLoggedTransportState = null
+
+        AppLogger.i(TAG, "Loading track index=$index id=${track.id} title='${track.title}' url=$trackUrl")
+
+        // Primary path for ALL UPnP/WiiM devices: standard AVTransport SetAVTransportURI + Play
+        val setUriOk = sendSoapAction(
+            serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+            controlUrl = device.avTransportControlUrl,
+            action = "SetAVTransportURI",
+            body = """
+                <InstanceID>0</InstanceID>
+                <CurrentURI>${escapeXml(trackUrl)}</CurrentURI>
+                <CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>
+            """.trimIndent()
+        )
+
+        if (setUriOk) {
+            queueNextUriBestEffort(tracks, index, port)
+
+            val playOk = if (playWhenReady) {
+                sendSoapAction(
+                    serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                    controlUrl = device.avTransportControlUrl,
+                    action = "Play",
+                    body = "<InstanceID>0</InstanceID><Speed>1</Speed>"
+                )
+            } else {
+                true
+            }
+
+            if (playOk) {
+                if (startPositionMs > 0L) {
+                    sendSoapAction(
+                        serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                        controlUrl = device.avTransportControlUrl,
+                        action = "Seek",
+                        body = """
+                            <InstanceID>0</InstanceID>
+                            <Unit>REL_TIME</Unit>
+                            <Target>${formatHhMmSs(startPositionMs)}</Target>
+                        """.trimIndent()
+                    )
+                }
+                if (!playWhenReady) {
+                    sendSoapAction(
+                        serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                        controlUrl = device.avTransportControlUrl,
+                        action = "Pause",
+                        body = "<InstanceID>0</InstanceID>"
+                    )
+                }
+                AppLogger.i(TAG, "AVTransport playback armed successfully for '${track.title}' (play=$playWhenReady)")
+                return true
+            }
+            AppLogger.w(TAG, "AVTransport SetAVTransportURI succeeded but Play SOAP failed")
+        } else {
+            AppLogger.w(TAG, "AVTransport SetAVTransportURI failed at ${device.avTransportControlUrl}")
+        }
+
+        // Fallback for LinkPlay speakers when UPnP AVTransport fails: direct track HTTP URL (not .m3u8)
+        if (device.supportsLinkPlay) {
+            val encodedTrackUrl = URLEncoder.encode(trackUrl, "UTF-8")
+            AppLogger.i(TAG, "Falling back to LinkPlay direct track URL: setPlayerCmd:play:$trackUrl")
+            val played = sendLinkPlayCommand("setPlayerCmd:play:$encodedTrackUrl")
+            if (played) {
+                if (startPositionMs > 0L) {
+                    sendLinkPlayCommand("setPlayerCmd:seek:${startPositionMs / 1000L}")
+                }
+                if (!playWhenReady) {
+                    sendLinkPlayCommand("setPlayerCmd:pause")
+                }
+                return true
+            }
+            AppLogger.w(TAG, "LinkPlay direct track play fallback also failed")
+        }
+
+        return false
+    }
+
+    private fun queueNextUriBestEffort(tracks: List<TrackInfo>, currentIndex: Int, port: Int) {
+        val nextIdx = resolveNextTrackIndex(tracks, currentIndex) ?: return
+        val nextTrack = tracks.getOrNull(nextIdx) ?: return
+        val nextUrl = "http://$localHostIp:$port/track/${nextTrack.id}.flac"
+        val nextDidl = buildDidlMetadata(nextTrack, localHostIp, port, nextUrl)
+        val ok = sendSoapAction(
+            serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+            controlUrl = device.avTransportControlUrl,
+            action = "SetNextAVTransportURI",
+            body = """
+                <InstanceID>0</InstanceID>
+                <NextURI>${escapeXml(nextUrl)}</NextURI>
+                <NextURIMetaData>${escapeXml(nextDidl)}</NextURIMetaData>
+            """.trimIndent()
+        )
+        AppLogger.d(TAG, "SetNextAVTransportURI idx=$nextIdx ('${nextTrack.title}') -> ok=$ok")
+    }
+
+    private fun resolveNextTrackIndex(tracks: List<TrackInfo>, currentIndex: Int): Int? {
+        if (tracks.isEmpty()) return null
+        if (_repeatMode.value == Player.REPEAT_MODE_ONE) return currentIndex
+        if (currentIndex + 1 < tracks.size) return currentIndex + 1
+        return if (_repeatMode.value == Player.REPEAT_MODE_ALL) 0 else null
     }
 
     private fun probeReachable(): Boolean {
@@ -359,15 +484,14 @@ open class WiimOutputController(
     override suspend fun play() {
         _isPlaying.value = true
         withContext(Dispatchers.IO) {
-            if (device.supportsLinkPlay) {
+            val upnpOk = sendSoapAction(
+                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                controlUrl = device.avTransportControlUrl,
+                action = "Play",
+                body = "<InstanceID>0</InstanceID><Speed>1</Speed>"
+            )
+            if (!upnpOk && device.supportsLinkPlay) {
                 sendLinkPlayCommand("setPlayerCmd:resume")
-            } else {
-                sendSoapAction(
-                    serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                    controlUrl = device.avTransportControlUrl,
-                    action = "Play",
-                    body = "<InstanceID>0</InstanceID><Speed>1</Speed>"
-                )
             }
         }
     }
@@ -375,15 +499,14 @@ open class WiimOutputController(
     override suspend fun pause() {
         _isPlaying.value = false
         withContext(Dispatchers.IO) {
-            if (device.supportsLinkPlay) {
+            val upnpOk = sendSoapAction(
+                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                controlUrl = device.avTransportControlUrl,
+                action = "Pause",
+                body = "<InstanceID>0</InstanceID>"
+            )
+            if (!upnpOk && device.supportsLinkPlay) {
                 sendLinkPlayCommand("setPlayerCmd:pause")
-            } else {
-                sendSoapAction(
-                    serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                    controlUrl = device.avTransportControlUrl,
-                    action = "Pause",
-                    body = "<InstanceID>0</InstanceID>"
-                )
             }
         }
     }
@@ -396,19 +519,18 @@ open class WiimOutputController(
         val targetMs = positionMs.coerceAtLeast(0L)
         _positionMs.value = targetMs
         withContext(Dispatchers.IO) {
-            if (device.supportsLinkPlay) {
+            val upnpOk = sendSoapAction(
+                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                controlUrl = device.avTransportControlUrl,
+                action = "Seek",
+                body = """
+                    <InstanceID>0</InstanceID>
+                    <Unit>REL_TIME</Unit>
+                    <Target>${formatHhMmSs(targetMs)}</Target>
+                """.trimIndent()
+            )
+            if (!upnpOk && device.supportsLinkPlay) {
                 sendLinkPlayCommand("setPlayerCmd:seek:${targetMs / 1000L}")
-            } else {
-                sendSoapAction(
-                    serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                    controlUrl = device.avTransportControlUrl,
-                    action = "Seek",
-                    body = """
-                        <InstanceID>0</InstanceID>
-                        <Unit>REL_TIME</Unit>
-                        <Target>${formatHhMmSs(targetMs)}</Target>
-                    """.trimIndent()
-                )
             }
         }
     }
@@ -428,38 +550,17 @@ open class WiimOutputController(
             }
         }
         withContext(Dispatchers.IO) {
-            if (device.supportsLinkPlay) {
-                sendLinkPlayCommand("setPlayerCmd:next")
+            if (currentList.getOrNull(nextIndex) != null && (httpServer?.listeningPort ?: -1) > 0) {
+                startPlaybackAtIndex(currentList, nextIndex, 0L, _isPlaying.value)
             } else {
-                val track = currentList.getOrNull(nextIndex)
-                val port = httpServer?.listeningPort ?: -1
-                if (track != null && port > 0) {
-                    val didl = buildDidlMetadata(track, localHostIp, port)
-                    sendSoapAction(
-                        serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                        controlUrl = device.avTransportControlUrl,
-                        action = "SetAVTransportURI",
-                        body = """
-                            <InstanceID>0</InstanceID>
-                            <CurrentURI>http://$localHostIp:$port/track/${track.id}.flac</CurrentURI>
-                            <CurrentURIMetaData>${escapeXml(didl)}</CurrentURIMetaData>
-                        """.trimIndent()
-                    )
-                    if (_isPlaying.value) {
-                        sendSoapAction(
-                            serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                            controlUrl = device.avTransportControlUrl,
-                            action = "Play",
-                            body = "<InstanceID>0</InstanceID><Speed>1</Speed>"
-                        )
-                    }
-                } else {
-                    sendSoapAction(
-                        serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                        controlUrl = device.avTransportControlUrl,
-                        action = "Next",
-                        body = "<InstanceID>0</InstanceID>"
-                    )
+                val upnpOk = sendSoapAction(
+                    serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                    controlUrl = device.avTransportControlUrl,
+                    action = "Next",
+                    body = "<InstanceID>0</InstanceID>"
+                )
+                if (!upnpOk && device.supportsLinkPlay) {
+                    sendLinkPlayCommand("setPlayerCmd:next")
                 }
             }
         }
@@ -478,15 +579,18 @@ open class WiimOutputController(
             }
         }
         withContext(Dispatchers.IO) {
-            if (device.supportsLinkPlay) {
-                sendLinkPlayCommand("setPlayerCmd:prev")
+            if (currentList.getOrNull(prevIndex) != null && (httpServer?.listeningPort ?: -1) > 0) {
+                startPlaybackAtIndex(currentList, prevIndex, 0L, _isPlaying.value)
             } else {
-                sendSoapAction(
+                val upnpOk = sendSoapAction(
                     serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
                     controlUrl = device.avTransportControlUrl,
                     action = "Previous",
                     body = "<InstanceID>0</InstanceID>"
                 )
+                if (!upnpOk && device.supportsLinkPlay) {
+                    sendLinkPlayCommand("setPlayerCmd:prev")
+                }
             }
         }
     }
@@ -495,9 +599,12 @@ open class WiimOutputController(
         val clamped = volumePercent.coerceIn(0, 100)
         _volume.value = clamped
         withContext(Dispatchers.IO) {
-            if (device.supportsLinkPlay) {
+            val linkPlayOk = if (device.supportsLinkPlay) {
                 sendLinkPlayCommand("setPlayerCmd:vol:$clamped")
             } else {
+                false
+            }
+            if (!linkPlayOk) {
                 sendSoapAction(
                     serviceUrn = "urn:schemas-upnp-org:service:RenderingControl:1",
                     controlUrl = device.renderingControlUrl,
@@ -526,6 +633,11 @@ open class WiimOutputController(
         withContext(Dispatchers.IO) {
             if (device.supportsLinkPlay) {
                 sendLinkPlayCommand("setPlayerCmd:loopmode:${toLinkPlayLoopMode(_shuffleModeEnabled.value, repeatMode)}")
+            }
+            val srv = httpServer ?: return@withContext
+            val port = srv.listeningPort
+            if (port > 0) {
+                queueNextUriBestEffort(_tracks.value, _currentTrackIndex.value, port)
             }
         }
     }
@@ -562,12 +674,11 @@ open class WiimOutputController(
 
     private suspend fun syncUpdatedPlaylist() {
         val srv = httpServer ?: return
-        _tracks.value = srv.getTracksSnapshot()
-        if (device.supportsLinkPlay && srv.listeningPort > 0) {
+        val updated = srv.getTracksSnapshot()
+        _tracks.value = updated
+        if (srv.listeningPort > 0) {
             withContext(Dispatchers.IO) {
-                val url = "http://$localHostIp:${srv.listeningPort}/playlist.m3u8"
-                val encoded = URLEncoder.encode(url, "UTF-8")
-                sendLinkPlayCommand("setPlayerCmd:playlist:$encoded")
+                queueNextUriBestEffort(updated, _currentTrackIndex.value, srv.listeningPort)
             }
         }
     }
@@ -575,17 +686,17 @@ open class WiimOutputController(
     override suspend fun release() {
         if (released) return
         released = true
+        AppLogger.i(TAG, "Releasing controller for '${device.friendlyName}'")
         stopPolling()
         withContext(Dispatchers.IO) {
-            if (device.supportsLinkPlay) {
+            val stopped = sendSoapAction(
+                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                controlUrl = device.avTransportControlUrl,
+                action = "Stop",
+                body = "<InstanceID>0</InstanceID>"
+            )
+            if (!stopped && device.supportsLinkPlay) {
                 sendLinkPlayCommand("setPlayerCmd:stop")
-            } else {
-                sendSoapAction(
-                    serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                    controlUrl = device.avTransportControlUrl,
-                    action = "Stop",
-                    body = "<InstanceID>0</InstanceID>"
-                )
             }
             httpServer?.stop()
             httpServer = null
@@ -603,6 +714,10 @@ open class WiimOutputController(
                     consecutiveFailures = 0
                 } else {
                     consecutiveFailures++
+                    AppLogger.d(
+                        TAG,
+                        "Poll failed ($consecutiveFailures/$MAX_CONSECUTIVE_POLL_FAILURES) for '${device.friendlyName}'"
+                    )
                     if (consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES && !connectionLostNotified) {
                         connectionLostNotified = true
                         AppLogger.w(TAG, "Lost connection to ${device.friendlyName} after $consecutiveFailures failed polls")
@@ -624,28 +739,31 @@ open class WiimOutputController(
 
     internal fun pollOnce(): Boolean {
         if (!device.supportsLinkPlay) {
-            val ok = sendSoapActionWithResponse(
-                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
-                controlUrl = device.avTransportControlUrl,
-                action = "GetPositionInfo",
-                body = "<InstanceID>0</InstanceID>"
-            )
-            if (ok != null) {
-                parseRelTimeFromSoap(ok)?.let { _positionMs.value = it }
-                return true
-            }
-            return false
+            return pollUpnpOnly()
         }
 
         val (code, body) = transport.get("${device.baseUrl}/httpapi.asp?command=getPlayerStatusEx")
         if (code !in 200..299 || body.isNullOrBlank()) {
-            return false
+            return pollUpnpOnly()
         }
         return try {
             val json = JSONObject(body)
             val statusStr = json.optString("status").ifBlank { json.optString("play_status") }
-            if (statusStr.isNotBlank()) {
-                _isPlaying.value = statusStr.equals("play", ignoreCase = true)
+            if (statusStr.isNotBlank() && statusStr != lastLoggedTransportState) {
+                lastLoggedTransportState = statusStr
+                AppLogger.d(
+                    TAG,
+                    "Poll '${device.friendlyName}' status=$statusStr curpos=${json.optString("curpos")} vol=${json.optString("vol")}"
+                )
+            }
+
+            if (statusStr.equals("play", ignoreCase = true) || statusStr.equals("playing", ignoreCase = true)) {
+                observedRemotePlayingForCurrentTrack = true
+                _isPlaying.value = true
+            } else if (statusStr.equals("pause", ignoreCase = true) || statusStr.equals("paused", ignoreCase = true)) {
+                _isPlaying.value = false
+            } else if (statusStr.equals("stop", ignoreCase = true) || statusStr.equals("stopped", ignoreCase = true)) {
+                handleRemoteStopped()
             }
 
             if (json.has("curpos")) {
@@ -664,19 +782,90 @@ open class WiimOutputController(
 
             if (json.has("plicurr")) {
                 val rawIdx = json.optString("plicurr").toIntOrNull() ?: json.optInt("plicurr", -1)
-                if (rawIdx >= 0) {
+                // In single-URI AVTransport mode WiiM reports plicurr="0"; do not clobber our queue index with 0.
+                if (rawIdx >= 0 && rawIdx < _tracks.value.size && (!usingSingleUriMode || rawIdx > 0)) {
+                    _currentTrackIndex.value = rawIdx
+                } else if (rawIdx >= 0 && _tracks.value.isEmpty() && !usingSingleUriMode) {
                     _currentTrackIndex.value = rawIdx
                 }
             }
 
-            decodeHexString(json.optString("Title"))?.let { _currentTitle.value = it }
-            decodeHexString(json.optString("Artist"))?.let { _currentArtist.value = it }
-            decodeHexString(json.optString("Album"))?.let { _currentAlbum.value = it }
+            decodeHexString(json.optString("Title"))?.takeIf { !isLikelyRawTrackUrl(it) }?.let {
+                _currentTitle.value = it
+            }
+            decodeHexString(json.optString("Artist"))?.takeIf { !isLikelyRawTrackUrl(it) }?.let {
+                _currentArtist.value = it
+            }
+            decodeHexString(json.optString("Album"))?.takeIf { !isLikelyRawTrackUrl(it) }?.let {
+                _currentAlbum.value = it
+            }
             true
         } catch (e: Exception) {
             AppLogger.w(TAG, "Failed parsing getPlayerStatusEx: ${e.message}")
             false
         }
+    }
+
+    private fun pollUpnpOnly(): Boolean {
+        val posXml = sendSoapActionWithResponse(
+            serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+            controlUrl = device.avTransportControlUrl,
+            action = "GetPositionInfo",
+            body = "<InstanceID>0</InstanceID>"
+        ) ?: return false
+
+        parseRelTimeFromSoap(posXml)?.let { _positionMs.value = it }
+
+        val transportXml = sendSoapActionWithResponse(
+            serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+            controlUrl = device.avTransportControlUrl,
+            action = "GetTransportInfo",
+            body = "<InstanceID>0</InstanceID>"
+        )
+        if (transportXml != null) {
+            val state = parseTransportStateFromSoap(transportXml)
+            if (state != null && state != lastLoggedTransportState) {
+                lastLoggedTransportState = state
+                AppLogger.d(TAG, "UPnP Poll '${device.friendlyName}' CurrentTransportState=$state")
+            }
+            when (state) {
+                "PLAYING" -> {
+                    observedRemotePlayingForCurrentTrack = true
+                    _isPlaying.value = true
+                }
+                "PAUSED_PLAYBACK" -> _isPlaying.value = false
+                "STOPPED" -> handleRemoteStopped()
+            }
+        }
+        return true
+    }
+
+    private fun handleRemoteStopped() {
+        if (!usingSingleUriMode || !observedRemotePlayingForCurrentTrack || !_isPlaying.value) {
+            return
+        }
+        observedRemotePlayingForCurrentTrack = false
+        val currentList = _tracks.value
+        val nextIdx = resolveNextTrackIndex(currentList, _currentTrackIndex.value)
+        if (nextIdx != null && (httpServer?.listeningPort ?: -1) > 0) {
+            AppLogger.i(TAG, "Track finished on '${device.friendlyName}'; auto-advancing to index=$nextIdx")
+            _currentTrackIndex.value = nextIdx
+            _positionMs.value = 0L
+            currentList.getOrNull(nextIdx)?.let { nextTrack ->
+                _currentTitle.value = nextTrack.title
+                _currentArtist.value = nextTrack.artist
+                _currentAlbum.value = nextTrack.albumTitle
+            }
+            startPlaybackAtIndex(currentList, nextIdx, 0L, playWhenReady = true)
+        } else {
+            AppLogger.i(TAG, "Queue ended on '${device.friendlyName}'")
+            _isPlaying.value = false
+        }
+    }
+
+    private fun isLikelyRawTrackUrl(text: String): Boolean {
+        val lower = text.lowercase()
+        return lower.startsWith("http://") || lower.startsWith("https://") || lower.endsWith(".flac")
     }
 
     private fun parseRelTimeFromSoap(xml: String): Long? {
@@ -685,9 +874,22 @@ open class WiimOutputController(
         return ((h.toLong() * 3600L) + (m.toLong() * 60L) + s.toLong()) * 1000L
     }
 
+    private fun parseTransportStateFromSoap(xml: String): String? {
+        val match = Regex("<CurrentTransportState>([^<]+)</CurrentTransportState>", RegexOption.IGNORE_CASE)
+            .find(xml) ?: return null
+        return match.groupValues.getOrNull(1)?.trim()?.uppercase()
+    }
+
     private fun sendLinkPlayCommand(command: String): Boolean {
-        val (code, body) = transport.get("${device.baseUrl}/httpapi.asp?command=$command")
-        return code in 200..299 && body != null
+        val url = "${device.baseUrl}/httpapi.asp?command=$command"
+        val (code, body) = transport.get(url)
+        val ok = code in 200..299 && !isLinkPlayResponseError(body)
+        if (!ok) {
+            AppLogger.w(TAG, "LinkPlay command '$command' failed: HTTP $code body=${body?.take(120)}")
+        } else {
+            AppLogger.d(TAG, "LinkPlay command '$command' -> HTTP $code body=${body?.take(80)}")
+        }
+        return ok
     }
 
     private fun sendSoapAction(
@@ -717,9 +919,12 @@ open class WiimOutputController(
         return if (code in 200..299) responseBody ?: "" else null
     }
 
-    private fun buildDidlMetadata(track: TrackInfo, ip: String, port: Int): String {
+    private fun buildDidlMetadata(track: TrackInfo, ip: String, port: Int, trackUrl: String): String {
         val artTag = if (track.albumId > 0L) {
             "<upnp:albumArtURI>http://$ip:$port/art/${track.albumId}.jpg</upnp:albumArtURI>"
+        } else ""
+        val durationAttr = if (track.durationMs > 0L) {
+            " duration=\"${formatDidlDuration(track.durationMs)}\""
         } else ""
         return """
             <DIDL-Lite xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/">
@@ -729,6 +934,7 @@ open class WiimOutputController(
                 <upnp:album>${escapeXml(track.albumTitle)}</upnp:album>
                 <upnp:originalTrackNumber>${track.trackNumber}</upnp:originalTrackNumber>
                 $artTag
+                <res protocolInfo="http-get:*:audio/flac:*"$durationAttr>${escapeXml(trackUrl)}</res>
                 <upnp:class>object.item.audioItem.musicTrack</upnp:class>
               </item>
             </DIDL-Lite>
@@ -747,38 +953,78 @@ open class WiimOutputController(
     @Suppress("DEPRECATION")
     protected open fun getWifiIpAddress(): String {
         try {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                val networks = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    listOfNotNull(cm.activeNetwork) + cm.allNetworks.toList()
+                } else {
+                    cm.allNetworks.toList()
+                }.distinct()
+
+                for (network in networks) {
+                    val caps = cm.getNetworkCapabilities(network) ?: continue
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                        val lp = cm.getLinkProperties(network)
+                        val ipv4 = lp?.linkAddresses
+                            ?.mapNotNull { it.address as? Inet4Address }
+                            ?.firstOrNull { !it.isLoopbackAddress && !it.isLinkLocalAddress }
+                            ?.hostAddress
+                        if (!ipv4.isNullOrBlank()) {
+                            AppLogger.d(TAG, "Resolved Wi-Fi IP via ConnectivityManager: $ipv4")
+                            return ipv4
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            AppLogger.d(TAG, "ConnectivityManager IP lookup failed: ${e.message}")
+        }
+
+        try {
             val interfaces = NetworkInterface.getNetworkInterfaces()
             if (interfaces != null) {
-                val all = interfaces.toList()
+                val all = interfaces.toList().filter { iface ->
+                    iface.isUp && !iface.isLoopback &&
+                        !iface.name.startsWith("tun") &&
+                        !iface.name.startsWith("ppp") &&
+                        !iface.name.startsWith("rmnet") &&
+                        !iface.name.startsWith("ccmni") &&
+                        !iface.name.startsWith("p2p") &&
+                        !iface.name.startsWith("dummy") &&
+                        !iface.name.startsWith("v4-")
+                }
                 val preferred = all.firstOrNull { iface ->
-                    iface.isUp && !iface.isLoopback &&
-                        (iface.name.startsWith("wlan") || iface.name.startsWith("wifi")) &&
+                    (iface.name.startsWith("wlan") || iface.name.startsWith("wifi") ||
+                        iface.name.startsWith("ap") || iface.name.startsWith("swlan")) &&
                         iface.inetAddresses.toList().any { it is Inet4Address && !it.isLoopbackAddress }
+                } ?: all.firstOrNull { iface ->
+                    iface.inetAddresses.toList().any { it is Inet4Address && !it.isLoopbackAddress }
                 }
-                val fallbackIface = preferred ?: all.firstOrNull { iface ->
-                    iface.isUp && !iface.isLoopback &&
-                        !iface.name.startsWith("tun") && !iface.name.startsWith("ppp") &&
-                        iface.inetAddresses.toList().any { it is Inet4Address && !it.isLoopbackAddress }
-                }
-                val addr = fallbackIface?.inetAddresses?.toList()
+                val addr = preferred?.inetAddresses?.toList()
                     ?.firstOrNull { it is Inet4Address && !it.isLoopbackAddress }
                     ?.hostAddress
-                if (!addr.isNullOrBlank()) return addr
+                if (!addr.isNullOrBlank()) {
+                    AppLogger.d(TAG, "Resolved Wi-Fi IP via NetworkInterface(${preferred?.name}): $addr")
+                    return addr
+                }
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLogger.d(TAG, "NetworkInterface IP lookup failed: ${e.message}")
         }
 
         return try {
             val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val ipInt = wm?.connectionInfo?.ipAddress ?: 0
             if (ipInt != 0) {
-                String.format(
+                val formatted = String.format(
                     "%d.%d.%d.%d",
                     ipInt and 0xff,
                     ipInt shr 8 and 0xff,
                     ipInt shr 16 and 0xff,
                     ipInt shr 24 and 0xff
                 )
+                AppLogger.d(TAG, "Resolved Wi-Fi IP via WifiManager: $formatted")
+                formatted
             } else {
                 "127.0.0.1"
             }

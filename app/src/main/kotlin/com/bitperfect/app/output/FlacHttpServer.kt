@@ -149,25 +149,41 @@ class FlacHttpServer(
     }
 
     private fun handleClient(socket: Socket) {
-        socket.use { client ->
-            client.soTimeout = 10_000
-            val input = BufferedInputStream(client.getInputStream())
-            val output = client.getOutputStream()
+        val remote = socket.remoteSocketAddress?.toString() ?: "unknown"
+        try {
+            socket.use { client ->
+                client.soTimeout = 10_000
+                val input = BufferedInputStream(client.getInputStream())
+                val output = client.getOutputStream()
 
-            val requestLines = readHttpHeaders(input)
-            if (requestLines.isEmpty()) return
+                val requestLines = readHttpHeaders(input)
+                if (requestLines.isEmpty()) return
 
-            val requestLineParts = requestLines.first().split(" ")
-            val method = requestLineParts.getOrNull(0)?.uppercase() ?: return
-            val rawPath = requestLineParts.getOrNull(1)?.substringBefore("?") ?: "/"
-            val headers = parseHeaders(requestLines.drop(1))
+                val requestLineParts = requestLines.first().split(" ")
+                val method = requestLineParts.getOrNull(0)?.uppercase() ?: return
+                val rawPath = requestLineParts.getOrNull(1)?.substringBefore("?") ?: "/"
+                val headers = parseHeaders(requestLines.drop(1))
+                val rangeHdr = headers["range"] ?: "-"
+                val ua = headers["user-agent"] ?: "-"
+                AppLogger.i(TAG, "HTTP <- $remote $method $rawPath Range=$rangeHdr UA=$ua")
 
-            when {
-                rawPath == "/playlist.m3u8" -> servePlaylist(method, output)
-                rawPath.startsWith("/track/") -> serveTrack(method, rawPath, headers, output)
-                rawPath.startsWith("/art/") -> serveArt(method, rawPath, output)
-                else -> sendSimpleResponse(output, 404, "Not Found", "text/plain", "Not Found".toByteArray())
+                when {
+                    rawPath == "/playlist.m3u8" || rawPath == "/playlist.m3u" ->
+                        servePlaylist(method, rawPath, output)
+                    rawPath.startsWith("/track/") ->
+                        serveTrack(method, rawPath, headers, output)
+                    rawPath.startsWith("/art/") ->
+                        serveArt(method, rawPath, output)
+                    else -> {
+                        AppLogger.w(TAG, "HTTP -> 404 Unknown path $rawPath for $remote")
+                        sendSimpleResponse(output, 404, "Not Found", "text/plain", "Not Found".toByteArray())
+                    }
+                }
             }
+        } catch (e: SocketException) {
+            AppLogger.d(TAG, "HTTP client $remote closed socket: ${e.message}")
+        } catch (t: Throwable) {
+            AppLogger.w(TAG, "HTTP handler error for $remote: ${t.javaClass.simpleName}: ${t.message}")
         }
     }
 
@@ -203,14 +219,19 @@ class FlacHttpServer(
         return map
     }
 
-    private fun servePlaylist(method: String, output: OutputStream) {
+    private fun servePlaylist(method: String, rawPath: String, output: OutputStream) {
         val host = hostIpProvider()
         val body = buildPlaylistM3u8(host).toByteArray(Charsets.UTF_8)
+        val contentType = if (rawPath.endsWith(".m3u")) {
+            "audio/x-mpegurl; charset=utf-8"
+        } else {
+            "application/vnd.apple.mpegurl; charset=utf-8"
+        }
         writeHeaders(
             output = output,
             statusCode = 200,
             statusText = "OK",
-            contentType = "application/vnd.apple.mpegurl; charset=utf-8",
+            contentType = contentType,
             contentLength = body.size.toLong(),
             extraHeaders = mapOf("Accept-Ranges" to "none")
         )
@@ -218,6 +239,7 @@ class FlacHttpServer(
             output.write(body)
         }
         output.flush()
+        AppLogger.i(TAG, "HTTP -> 200 $rawPath ($contentType, ${body.size} bytes)")
     }
 
     private fun serveTrack(
@@ -231,76 +253,127 @@ class FlacHttpServer(
         val trackId = idPart.toLongOrNull()
         val track = trackId?.let { id -> trackList.find { it.id == id } }
         if (track == null) {
+            AppLogger.w(TAG, "HTTP -> 404 Track id=$idPart not in active trackList (size=${trackList.size})")
             sendSimpleResponse(output, 404, "Not Found", "text/plain", "Track not found".toByteArray())
             return
         }
 
         val file = resolveTrackFile(track)
-        if (file != null && file.exists() && file.isFile) {
-            serveFileWithRanges(method, file, "audio/flac", headers["range"], output)
-            return
+        if (file != null) {
+            AppLogger.d(TAG, "Serving track id=${track.id} via File(${file.absolutePath}, len=${file.length()})")
+            if (serveFileWithRanges(method, file, "audio/flac", headers["range"], output)) {
+                return
+            }
         }
 
-        val contentUri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, track.id)
-        try {
-            val afd = context.contentResolver.openAssetFileDescriptor(contentUri, "r")
-            if (afd != null) {
-                afd.use { descriptor ->
-                    val totalLen = descriptor.length
-                    if (totalLen > 0) {
-                        val rangeHeader = headers["range"]
-                        val parsedRange = parseByteRange(rangeHeader, totalLen)
-                        if (rangeHeader != null && parsedRange == null) {
-                            writeRangeNotSatisfiable(output, totalLen)
-                            return
-                        }
-                        if (parsedRange != null) {
-                            val (start, end) = parsedRange
-                            val length = end - start + 1
-                            writeHeaders(
-                                output = output,
-                                statusCode = 206,
-                                statusText = "Partial Content",
-                                contentType = "audio/flac",
-                                contentLength = length,
-                                extraHeaders = mapOf(
-                                    "Accept-Ranges" to "bytes",
-                                    "Content-Range" to "bytes $start-$end/$totalLen"
+        val uriCandidates = buildList {
+            listOfNotNull(track.dataPath, track.filePath)
+                .filter { it.startsWith("content://") }
+                .forEach { rawUri -> runCatching { add(Uri.parse(rawUri)) } }
+            if (track.id > 0L) {
+                add(ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, track.id))
+            }
+        }.distinct()
+
+        for (contentUri in uriCandidates) {
+            try {
+                val afd = context.contentResolver.openAssetFileDescriptor(contentUri, "r")
+                if (afd != null) {
+                    afd.use { descriptor ->
+                        val resolvedLen = descriptor.length.takeIf { it > 0L }
+                            ?: descriptor.parcelFileDescriptor.statSize.takeIf { it > 0L }
+                            ?: queryMediaStoreSize(contentUri)
+                        AppLogger.d(TAG, "Serving track id=${track.id} via ContentUri($contentUri, resolvedLen=$resolvedLen)")
+                        if (resolvedLen != null && resolvedLen > 0L) {
+                            val rangeHeader = headers["range"]
+                            val parsedRange = parseByteRange(rangeHeader, resolvedLen)
+                            if (rangeHeader != null && parsedRange == null) {
+                                AppLogger.w(TAG, "HTTP -> 416 $rawPath Range=$rangeHeader len=$resolvedLen")
+                                writeRangeNotSatisfiable(output, resolvedLen)
+                                return
+                            }
+                            if (parsedRange != null) {
+                                val (start, end) = parsedRange
+                                val length = end - start + 1
+                                val stream = if (method != "HEAD") descriptor.createInputStream() else null
+                                writeHeaders(
+                                    output = output,
+                                    statusCode = 206,
+                                    statusText = "Partial Content",
+                                    contentType = "audio/flac",
+                                    contentLength = length,
+                                    extraHeaders = mapOf(
+                                        "Accept-Ranges" to "bytes",
+                                        "Content-Range" to "bytes $start-$end/$resolvedLen"
+                                    )
                                 )
-                            )
-                            if (method != "HEAD") {
-                                descriptor.createInputStream().use { stream ->
-                                    skipExact(stream, start)
-                                    copyBounded(stream, output, length)
+                                var sent = 0L
+                                if (stream != null) {
+                                    stream.use { s ->
+                                        skipExact(s, start)
+                                        sent = copyBounded(s, output, length)
+                                    }
                                 }
+                                output.flush()
+                                AppLogger.i(TAG, "HTTP -> 206 $rawPath ContentUri bytes $start-$end/$resolvedLen sent=$sent")
+                                return
+                            } else {
+                                val stream = if (method != "HEAD") descriptor.createInputStream() else null
+                                writeHeaders(
+                                    output = output,
+                                    statusCode = 200,
+                                    statusText = "OK",
+                                    contentType = "audio/flac",
+                                    contentLength = resolvedLen,
+                                    extraHeaders = mapOf("Accept-Ranges" to "bytes")
+                                )
+                                var sent = 0L
+                                if (stream != null) {
+                                    stream.use { s ->
+                                        sent = copyBounded(s, output, resolvedLen)
+                                    }
+                                }
+                                output.flush()
+                                AppLogger.i(TAG, "HTTP -> 200 $rawPath ContentUri len=$resolvedLen sent=$sent")
+                                return
                             }
-                            output.flush()
-                            return
                         } else {
-                            writeHeaders(
-                                output = output,
-                                statusCode = 200,
-                                statusText = "OK",
-                                contentType = "audio/flac",
-                                contentLength = totalLen,
-                                extraHeaders = mapOf("Accept-Ranges" to "bytes")
-                            )
-                            if (method != "HEAD") {
-                                descriptor.createInputStream().use { stream ->
-                                    copyBounded(stream, output, totalLen)
-                                }
-                            }
-                            output.flush()
-                            return
+                            AppLogger.w(TAG, "ContentUri $contentUri has unknown length; skipping to next source")
                         }
                     }
                 }
+            } catch (e: Exception) {
+                AppLogger.w(TAG, "Failed opening track URI $contentUri: ${e.javaClass.simpleName}: ${e.message}")
             }
-        } catch (e: Exception) {
-            AppLogger.w(TAG, "Failed opening track URI $contentUri: ${e.message}")
         }
 
+        AppLogger.e(
+            TAG,
+            "HTTP -> 404 Track file unavailable id=${track.id} dataPath=${track.dataPath} filePath=${track.filePath}"
+        )
         sendSimpleResponse(output, 404, "Not Found", "text/plain", "Track file unavailable".toByteArray())
+    }
+
+    private fun queryMediaStoreSize(uri: Uri): Long? {
+        return try {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                    if (idx >= 0) cursor.getLong(idx).takeIf { it > 0L } else null
+                } else {
+                    null
+                }
+            }
+        } catch (e: Exception) {
+            AppLogger.d(TAG, "MediaColumns.SIZE query failed for $uri: ${e.message}")
+            null
+        }
     }
 
     private fun resolveTrackFile(track: TrackInfo): File? {
@@ -308,7 +381,10 @@ class FlacHttpServer(
         for (path in candidates) {
             if (path.isBlank() || path.startsWith("content://")) continue
             val f = File(path)
-            if (f.exists() && f.isFile) return f
+            if (f.exists() && f.isFile && f.canRead()) {
+                return f
+            }
+            AppLogger.d(TAG, "Skipping unreadable/missing File($path) exists=${f.exists()} canRead=${f.canRead()}")
         }
         return null
     }
@@ -319,63 +395,86 @@ class FlacHttpServer(
         mimeType: String,
         rangeHeader: String?,
         output: OutputStream
-    ) {
+    ): Boolean {
         val fileLen = file.length()
+        if (fileLen <= 0L) {
+            AppLogger.w(TAG, "File ${file.absolutePath} reports non-positive length $fileLen")
+            return false
+        }
         val parsedRange = parseByteRange(rangeHeader, fileLen)
         if (rangeHeader != null && parsedRange == null) {
+            AppLogger.w(TAG, "HTTP -> 416 ${file.name} Range=$rangeHeader len=$fileLen")
             writeRangeNotSatisfiable(output, fileLen)
-            return
+            return true
         }
 
-        if (parsedRange != null) {
-            val (start, end) = parsedRange
-            val len = end - start + 1
-            writeHeaders(
-                output = output,
-                statusCode = 206,
-                statusText = "Partial Content",
-                contentType = mimeType,
-                contentLength = len,
-                extraHeaders = mapOf(
-                    "Accept-Ranges" to "bytes",
-                    "Content-Range" to "bytes $start-$end/$fileLen"
+        return try {
+            if (parsedRange != null) {
+                val (start, end) = parsedRange
+                val len = end - start + 1
+                val raf = if (method != "HEAD") RandomAccessFile(file, "r") else null
+                writeHeaders(
+                    output = output,
+                    statusCode = 206,
+                    statusText = "Partial Content",
+                    contentType = mimeType,
+                    contentLength = len,
+                    extraHeaders = mapOf(
+                        "Accept-Ranges" to "bytes",
+                        "Content-Range" to "bytes $start-$end/$fileLen"
+                    )
                 )
-            )
-            if (method != "HEAD") {
-                RandomAccessFile(file, "r").use { raf ->
-                    raf.seek(start)
-                    val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                    var remaining = len
-                    while (remaining > 0) {
-                        val toRead = minOf(remaining, buffer.size.toLong()).toInt()
-                        val read = raf.read(buffer, 0, toRead)
-                        if (read <= 0) break
-                        output.write(buffer, 0, read)
-                        remaining -= read
+                var sent = 0L
+                if (raf != null) {
+                    raf.use { r ->
+                        r.seek(start)
+                        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                        var remaining = len
+                        while (remaining > 0) {
+                            val toRead = minOf(remaining, buffer.size.toLong()).toInt()
+                            val read = r.read(buffer, 0, toRead)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            remaining -= read
+                            sent += read
+                        }
                     }
                 }
-            }
-            output.flush()
-        } else {
-            writeHeaders(
-                output = output,
-                statusCode = 200,
-                statusText = "OK",
-                contentType = mimeType,
-                contentLength = fileLen,
-                extraHeaders = mapOf("Accept-Ranges" to "bytes")
-            )
-            if (method != "HEAD") {
-                file.inputStream().use { input ->
-                    val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read <= 0) break
-                        output.write(buffer, 0, read)
+                output.flush()
+                AppLogger.i(TAG, "HTTP -> 206 ${file.name} bytes $start-$end/$fileLen sent=$sent")
+                true
+            } else {
+                val input = if (method != "HEAD") file.inputStream() else null
+                writeHeaders(
+                    output = output,
+                    statusCode = 200,
+                    statusText = "OK",
+                    contentType = mimeType,
+                    contentLength = fileLen,
+                    extraHeaders = mapOf("Accept-Ranges" to "bytes")
+                )
+                var sent = 0L
+                if (input != null) {
+                    input.use { stream ->
+                        val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            output.write(buffer, 0, read)
+                            sent += read
+                        }
                     }
                 }
+                output.flush()
+                AppLogger.i(TAG, "HTTP -> 200 ${file.name} len=$fileLen sent=$sent")
+                true
             }
-            output.flush()
+        } catch (e: SocketException) {
+            AppLogger.d(TAG, "Client disconnected while streaming ${file.name}: ${e.message}")
+            true
+        } catch (e: Exception) {
+            AppLogger.w(TAG, "File streaming failed for ${file.absolutePath}: ${e.javaClass.simpleName}: ${e.message}")
+            false
         }
     }
 
@@ -500,15 +599,18 @@ class FlacHttpServer(
         }
     }
 
-    private fun copyBounded(input: InputStream, output: OutputStream, length: Long) {
+    private fun copyBounded(input: InputStream, output: OutputStream, length: Long): Long {
         val buffer = ByteArray(STREAM_BUFFER_SIZE)
         var remaining = length
+        var totalSent = 0L
         while (remaining > 0) {
             val toRead = minOf(remaining, buffer.size.toLong()).toInt()
             val read = input.read(buffer, 0, toRead)
             if (read <= 0) break
             output.write(buffer, 0, read)
             remaining -= read
+            totalSent += read
         }
+        return totalSent
     }
 }
