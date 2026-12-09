@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,21 +37,29 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import kotlinx.coroutines.flow.StateFlow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.bitperfect.app.ui.theme.VerificationGreen
 import androidx.compose.material3.IconButton
+
+val LocalBottomContentPadding = compositionLocalOf { 0.dp }
 
 @Composable
 fun NowPlayingBar(
@@ -190,3 +200,90 @@ fun NowPlayingBar(
                 }
     }
 }
+
+@Composable
+fun NowPlayingSheetContainer(
+    containerHeight: Dp,
+    currentAlbumArtUri: Uri?,
+    progressProvider: () -> Float,
+    miniPlayerContent: @Composable () -> Unit,
+    expandedContent: @Composable () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val showScreen by remember { derivedStateOf { progressProvider() > 0.01f } }
+    val showBar by remember { derivedStateOf { progressProvider() < 0.5f } }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(containerHeight)
+            .testTag("now_playing_sheet_container")
+    ) {
+        // Shared Blurred Album Art / Frosted Background
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val p = progressProvider()
+                    val cornerPx = with(density) { (24.dp * (1f - p)).toPx() }
+                    clip = true
+                    shape = RoundedCornerShape(
+                        topStart = cornerPx,
+                        topEnd = cornerPx,
+                        bottomStart = 0f,
+                        bottomEnd = 0f
+                    )
+                    alpha = 0.88f + 0.12f * (p * 4f).coerceIn(0f, 1f)
+                }
+        ) {
+            if (currentAlbumArtUri != null) {
+                AsyncImage(
+                    model = ImageRequest.Builder(LocalContext.current)
+                        .data(currentAlbumArtUri)
+                        .allowHardware(false)
+                        .crossfade(true)
+                        .build(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .blur(50.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.7f))
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xFF191C20))
+                )
+            }
+        }
+
+        if (showScreen) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = progressProvider() }
+            ) {
+                expandedContent()
+            }
+        }
+
+        if (showBar) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .graphicsLayer { alpha = (1f - progressProvider() * 2f).coerceIn(0f, 1f) }
+            ) {
+                miniPlayerContent()
+            }
+        }
+    }
+}
+

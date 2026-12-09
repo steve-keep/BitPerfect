@@ -46,6 +46,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.testTag
@@ -266,122 +268,121 @@ class MainActivity : ComponentActivity() {
             val coroutineScope = rememberCoroutineScope()
 
             BitPerfectTheme {
-                BottomSheetScaffold(
-                    scaffoldState = bottomSheetScaffoldState,
-                    snackbarHost = { SnackbarHost(snackbarHostState) },
-                    sheetPeekHeight = if (currentTrackTitle != null) {
-                        64.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val containerHeight = maxHeight
+                    val density = LocalDensity.current
+                    val containerHeightPx = with(density) { containerHeight.toPx() }
+                    val navBarBottomPadding = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                    val sheetPeekHeight = if (currentTrackTitle != null) {
+                        64.dp + navBarBottomPadding
                     } else {
                         0.dp
-                    },
-                    sheetDragHandle = null,
-                    sheetContent = {
-                        if (currentTrackTitle != null) {
-                            BackHandler(
-                                enabled = bottomSheetScaffoldState.bottomSheetState.currentValue == SheetValue.Expanded ||
-                                          bottomSheetScaffoldState.bottomSheetState.targetValue == SheetValue.Expanded
-                            ) {
-                                coroutineScope.launch {
-                                    bottomSheetScaffoldState.bottomSheetState.partialExpand()
-                                }
-                            }
-                        }
+                    }
+                    val peekHeightPx = with(density) { sheetPeekHeight.toPx() }
 
-                        val density = androidx.compose.ui.platform.LocalDensity.current
-                        val screenHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
-                        val screenHeightPx = with(density) { screenHeight.toPx() }
-                        val peekHeightPx = with(density) {
+                    LaunchedEffect(currentTrackTitle) {
+                        if (currentTrackTitle == null &&
+                            (bottomSheetScaffoldState.bottomSheetState.currentValue == SheetValue.Expanded ||
+                                bottomSheetScaffoldState.bottomSheetState.targetValue == SheetValue.Expanded)
+                        ) {
+                            bottomSheetScaffoldState.bottomSheetState.partialExpand()
+                        }
+                    }
+
+                    val progressProvider: () -> Float = {
+                        try {
+                            val offset = bottomSheetScaffoldState.bottomSheetState.requireOffset()
+                            val maxOffset = containerHeightPx - peekHeightPx
+                            if (maxOffset <= 0f) 0f else {
+                                (1f - (offset / maxOffset)).coerceIn(0f, 1f)
+                            }
+                        } catch (e: IllegalStateException) {
+                            if (bottomSheetScaffoldState.bottomSheetState.targetValue == SheetValue.Expanded) 1f else 0f
+                        }
+                    }
+
+                    BottomSheetScaffold(
+                        scaffoldState = bottomSheetScaffoldState,
+                        snackbarHost = { SnackbarHost(snackbarHostState) },
+                        sheetPeekHeight = sheetPeekHeight,
+                        sheetShape = RectangleShape,
+                        sheetContainerColor = Color.Transparent,
+                        sheetShadowElevation = 0.dp,
+                        sheetTonalElevation = 0.dp,
+                        sheetSwipeEnabled = currentTrackTitle != null,
+                        sheetDragHandle = null,
+                        sheetContent = {
                             if (currentTrackTitle != null) {
-                                (64.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()).toPx()
-                            } else {
-                                0f
-                            }
-                        }
-
-                        val progressProvider: () -> Float = {
-                            try {
-                                val offset = bottomSheetScaffoldState.bottomSheetState.requireOffset()
-                                // offset is y coordinate. When expanded, offset is 0.
-                                // When partial, offset is screenHeightPx - peekHeightPx.
-                                val maxOffset = screenHeightPx - peekHeightPx
-                                if (maxOffset <= 0) 0f else {
-                                    val fraction = 1f - (offset / maxOffset)
-                                    fraction.coerceIn(0f, 1f)
-                                }
-                            } catch (e: IllegalStateException) {
-                                if (bottomSheetScaffoldState.bottomSheetState.targetValue == SheetValue.Expanded) 1f else 0f
-                            }
-                        }
-
-                        val showScreen by remember { derivedStateOf { progressProvider() > 0.01f } }
-
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            // Shared Blurred Album Art Background
-                            if (currentAlbumArtUri != null) {
-                                AsyncImage(
-                                    model = ImageRequest.Builder(LocalContext.current)
-                                        .data(currentAlbumArtUri)
-                                        .allowHardware(false)
-                                        .crossfade(true)
-                                        .build(),
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .blur(50.dp)
-                                )
-                                // Dark overlay
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color.Black.copy(alpha = 0.7f))
-                                )
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color(0xFF191C20))
-                                )
-                            }
-
-                            if (showScreen) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .graphicsLayer { alpha = progressProvider() }
+                                BackHandler(
+                                    enabled = bottomSheetScaffoldState.bottomSheetState.currentValue == SheetValue.Expanded ||
+                                              bottomSheetScaffoldState.bottomSheetState.targetValue == SheetValue.Expanded
                                 ) {
-                                    NowPlayingScreen(
-                                        viewModel = appViewModel,
-                                        enabled = isControllerReady,
-                                        isExternalOutput = isExternalOutput,
-                                        onOutputDeviceClick = { openOutputSheetWithPermissionCheck() },
-                                        onCollapse = {
-                                            coroutineScope.launch {
-                                                bottomSheetScaffoldState.bottomSheetState.partialExpand()
-                                            }
-                                        },
-                                        primaryColor = displayColor
-                                    )
+                                    coroutineScope.launch {
+                                        bottomSheetScaffoldState.bottomSheetState.partialExpand()
+                                    }
                                 }
+
+                                NowPlayingSheetContainer(
+                                    containerHeight = containerHeight,
+                                    currentAlbumArtUri = currentAlbumArtUri,
+                                    progressProvider = progressProvider,
+                                    miniPlayerContent = {
+                                        NowPlayingBar(
+                                            isPlayingFlow = appViewModel.isPlaying,
+                                            currentTrackTitle = currentTrackTitle,
+                                            currentTrackArtist = currentTrackArtist,
+                                            currentAlbumArtUri = currentAlbumArtUri,
+                                            enabled = isControllerReady,
+                                            isExternalOutput = isExternalOutput,
+                                            onPlayPause = { appViewModel.togglePlayPause() },
+                                            onOutputDeviceClick = { openOutputSheetWithPermissionCheck() },
+                                            onExpand = {
+                                                coroutineScope.launch {
+                                                    bottomSheetScaffoldState.bottomSheetState.expand()
+                                                }
+                                            },
+                                            primaryColor = displayColor,
+                                            activeOutputName = activeOutputDisplayName
+                                        )
+                                    },
+                                    expandedContent = {
+                                        NowPlayingScreen(
+                                            viewModel = appViewModel,
+                                            enabled = isControllerReady,
+                                            isExternalOutput = isExternalOutput,
+                                            onOutputDeviceClick = { openOutputSheetWithPermissionCheck() },
+                                            onCollapse = {
+                                                coroutineScope.launch {
+                                                    bottomSheetScaffoldState.bottomSheetState.partialExpand()
+                                                }
+                                            },
+                                            primaryColor = displayColor
+                                        )
+                                    }
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.fillMaxWidth().height(0.dp))
                             }
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                ) { innerPadding ->
-                    NavHost(
-                        navController = navController,
-                        startDestination = AppRoutes.DeviceList,
-                        modifier = Modifier.padding(
-                            top = 0.dp,
-                            start = innerPadding.calculateStartPadding(layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current),
-                            end = innerPadding.calculateEndPadding(layoutDirection = androidx.compose.ui.platform.LocalLayoutDirection.current),
-                            bottom = innerPadding.calculateBottomPadding()
-                        ).fillMaxSize(),
-                        enterTransition = { slideInHorizontally { width -> width } + fadeIn() },
-                        exitTransition = { slideOutHorizontally { width -> -width } + fadeOut() },
-                        popEnterTransition = { slideInHorizontally { width -> -width } + fadeIn() },
-                        popExitTransition = { slideOutHorizontally { width -> width } + fadeOut() }
-                    ) {
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    ) { innerPadding ->
+                        val layoutDirection = LocalLayoutDirection.current
+                        val bottomOverlayPadding = innerPadding.calculateBottomPadding().coerceAtLeast(navBarBottomPadding)
+                        CompositionLocalProvider(LocalBottomContentPadding provides bottomOverlayPadding) {
+                            NavHost(
+                                navController = navController,
+                                startDestination = AppRoutes.DeviceList,
+                                modifier = Modifier.padding(
+                                    top = 0.dp,
+                                    start = innerPadding.calculateStartPadding(layoutDirection),
+                                    end = innerPadding.calculateEndPadding(layoutDirection),
+                                    bottom = 0.dp
+                                ).fillMaxSize(),
+                                enterTransition = { slideInHorizontally { width -> width } + fadeIn() },
+                                exitTransition = { slideOutHorizontally { width -> -width } + fadeOut() },
+                                popEnterTransition = { slideInHorizontally { width -> -width } + fadeIn() },
+                                popExitTransition = { slideOutHorizontally { width -> width } + fadeOut() }
+                            ) {
                         composable(AppRoutes.DeviceList) {
                             val bannerState by appViewModel.ripBannerState.collectAsStateWithLifecycle()
                             val artists by appViewModel.artists.collectAsStateWithLifecycle()
@@ -573,62 +574,6 @@ class MainActivity : ComponentActivity() {
                                 onNavigateBack = { navController.popBackStack() }
                             )
                         }
-                    }
-                }
-
-                if (currentTrackTitle != null) {
-                    val density = androidx.compose.ui.platform.LocalDensity.current
-                    val screenHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp
-                    val screenHeightPx = with(density) { screenHeight.toPx() }
-                    val peekHeightPx = with(density) {
-                        (64.dp + WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()).toPx()
-                    }
-                    val progressProvider: () -> Float = {
-                        try {
-                            val offset = bottomSheetScaffoldState.bottomSheetState.requireOffset()
-                            val maxOffset = screenHeightPx - peekHeightPx
-                            if (maxOffset <= 0) 0f else {
-                                val fraction = 1f - (offset / maxOffset)
-                                fraction.coerceIn(0f, 1f)
-                            }
-                        } catch (e: IllegalStateException) {
-                            if (bottomSheetScaffoldState.bottomSheetState.targetValue == SheetValue.Expanded) 1f else 0f
-                        }
-                    }
-
-                    val showBar by remember { derivedStateOf { progressProvider() < 0.99f } }
-
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.BottomCenter
-                    ) {
-                        AnimatedVisibility(
-                            visible = showBar,
-                            enter = slideInVertically { it },
-                            exit = slideOutVertically { it }
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .graphicsLayer { alpha = 1f - progressProvider() }
-                            ) {
-                            NowPlayingBar(
-                                isPlayingFlow = appViewModel.isPlaying,
-                                currentTrackTitle = currentTrackTitle,
-                                currentTrackArtist = currentTrackArtist,
-                                currentAlbumArtUri = currentAlbumArtUri,
-                                enabled = isControllerReady,
-                                isExternalOutput = isExternalOutput,
-                                onPlayPause = { appViewModel.togglePlayPause() },
-                                onOutputDeviceClick = { openOutputSheetWithPermissionCheck() },
-                                onExpand = {
-                                    coroutineScope.launch {
-                                        bottomSheetScaffoldState.bottomSheetState.expand()
-                                    }
-                                },
-                                primaryColor = displayColor,
-                                activeOutputName = activeOutputDisplayName
-                            )
                             }
                         }
                     }

@@ -81,11 +81,13 @@ fun SettingsScreen(
         }
     }
 
+    val bottomInset = LocalBottomContentPadding.current
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
             .testTag("settings_list"),
+        contentPadding = PaddingValues(bottom = bottomInset + 16.dp),
         verticalArrangement = Arrangement.spacedBy(1.dp) // Minimal spacing for the "slabs" feel
     ) {
         item {

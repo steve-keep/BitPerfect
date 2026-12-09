@@ -58,11 +58,12 @@ fun AboutScreen(
         }
     }
 
+    val bottomInset = LocalBottomContentPadding.current
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .padding(horizontal = 16.dp),
-        contentPadding = PaddingValues(top = 16.dp, bottom = 32.dp),
+        contentPadding = PaddingValues(top = 16.dp, bottom = bottomInset + 32.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         if (stats != null) {

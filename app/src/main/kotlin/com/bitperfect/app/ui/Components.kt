@@ -944,6 +944,8 @@ fun LibrarySection(
             (defaultAlbumWidth * 2) + 16.dp
         }
 
+        val bottomInset = LocalBottomContentPadding.current
+
         if (!isConfigured) {
             Column(
                 modifier = Modifier
@@ -951,7 +953,12 @@ fun LibrarySection(
                     .padding(top = topContentPadding)
             ) {
                 headerContent?.invoke()
-                Box(Modifier.fillMaxWidth().weight(1f)) {
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .padding(bottom = bottomInset)
+                ) {
                     Text(
                         "Set an output folder in Settings to browse your library",
                         Modifier.align(Alignment.Center),
@@ -965,7 +972,7 @@ fun LibrarySection(
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("library_vertical_list"),
-                contentPadding = PaddingValues(top = topContentPadding, bottom = 24.dp)
+                contentPadding = PaddingValues(top = topContentPadding, bottom = bottomInset + 24.dp)
             ) {
                 if (headerContent != null) {
                     item(key = "device_header", contentType = "device_header") {

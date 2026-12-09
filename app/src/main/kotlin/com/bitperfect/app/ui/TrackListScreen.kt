@@ -169,11 +169,12 @@ fun TrackListScreen(
                 }
             }
 
+            val bottomInset = LocalBottomContentPadding.current
             Box(modifier = Modifier.fillMaxSize()) {
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(bottom = 16.dp)
+                    contentPadding = PaddingValues(bottom = bottomInset + 16.dp)
                 ) {
                 item {
                     val overallProgress = remember(ripStates) {

@@ -68,10 +68,11 @@ fun ArtistScreen(
                 }
             }
 
+            val bottomInset = LocalBottomContentPadding.current
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 16.dp)
+                contentPadding = PaddingValues(bottom = bottomInset + 16.dp)
             ) {
                 item {
                     Box(
