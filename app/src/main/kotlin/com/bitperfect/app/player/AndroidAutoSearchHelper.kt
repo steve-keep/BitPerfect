@@ -28,11 +28,9 @@ object AndroidAutoSearchHelper {
     internal fun searchMediaItems(
         query: String,
         artists: List<ArtistInfo>,
-        tracks: List<TrackInfo>,
         artistThumbnailProvider: (String) -> String? = { null },
         artistsGroupTitle: String = "Artists",
-        albumsGroupTitle: String = "Albums",
-        songsGroupTitle: String = "Songs"
+        albumsGroupTitle: String = "Albums"
     ): List<MediaItem> {
         val normalizedQuery = query.trim().lowercase()
         val tokens = tokenize(query)
@@ -56,8 +54,15 @@ object AndroidAutoSearchHelper {
 
         val artistItems = matchedArtists.map { (_, artist) ->
             val thumbnailUrl = artistThumbnailProvider(artist.name)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
             val artworkUri = thumbnailUrl?.let { Uri.parse(it) } ?: artist.albums.firstOrNull()?.artUri
-            buildArtistMediaItem(artist = artist, artworkUri = artworkUri, groupTitle = artistsGroupTitle)
+            buildArtistMediaItem(
+                artist = artist,
+                artworkUri = artworkUri,
+                groupTitle = artistsGroupTitle,
+                singleItemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
+            )
         }
 
         // 2. Match Albums (by album title, artist name, or combined "artist album" tokens)
@@ -96,39 +101,12 @@ object AndroidAutoSearchHelper {
             buildAlbumMediaItem(
                 artistName = pair.first.name,
                 album = pair.second,
-                groupTitle = albumsGroupTitle
+                groupTitle = albumsGroupTitle,
+                singleItemStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM
             )
         }
 
-        // 3. Match Tracks
-        val matchedTracks = tracks.mapNotNull { track ->
-            val titleLower = track.title.lowercase()
-            val artistLower = track.artist.lowercase()
-            val albumLower = track.albumTitle.lowercase()
-            val combinedLower = "$titleLower $artistLower $albumLower"
-            if (tokens.all { combinedLower.contains(it) }) {
-                val rank = when {
-                    titleLower == normalizedQuery -> 0
-                    titleLower.startsWith(normalizedQuery) -> 1
-                    titleLower.contains(normalizedQuery) -> 2
-                    tokens.all { titleLower.contains(it) } -> 3
-                    else -> 4
-                }
-                rank to track
-            } else {
-                null
-            }
-        }.sortedWith(
-            compareBy<Pair<Int, TrackInfo>> { it.first }
-                .thenBy { it.second.title.lowercase() }
-                .thenBy { it.second.trackNumber }
-        )
-
-        val trackItems = matchedTracks.distinctBy { it.second.id }.map { (_, track) ->
-            buildPlayableTrackMediaItem(track = track, groupTitle = songsGroupTitle)
-        }
-
-        return artistItems + albumItems + trackItems
+        return artistItems + albumItems
     }
 
     internal fun resolveVoiceSearchTracks(
@@ -256,11 +234,15 @@ object AndroidAutoSearchHelper {
     internal fun buildArtistMediaItem(
         artist: ArtistInfo,
         artworkUri: Uri?,
-        groupTitle: String? = null
+        groupTitle: String? = null,
+        singleItemStyle: Int? = null
     ): MediaItem {
         val extras = Bundle().apply {
             putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
             putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
+            if (singleItemStyle != null) {
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_SINGLE_ITEM, singleItemStyle)
+            }
             if (!groupTitle.isNullOrBlank()) {
                 putString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE, groupTitle)
             }
@@ -285,11 +267,15 @@ object AndroidAutoSearchHelper {
     internal fun buildAlbumMediaItem(
         artistName: String,
         album: AlbumInfo,
-        groupTitle: String? = null
+        groupTitle: String? = null,
+        singleItemStyle: Int? = null
     ): MediaItem {
         val extras = Bundle().apply {
-            putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
+            putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
             putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
+            if (singleItemStyle != null) {
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_SINGLE_ITEM, singleItemStyle)
+            }
             if (!groupTitle.isNullOrBlank()) {
                 putString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE, groupTitle)
             }

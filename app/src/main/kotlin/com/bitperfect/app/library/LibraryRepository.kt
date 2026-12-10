@@ -521,7 +521,8 @@ open class LibraryRepository(private val context: Context) {
                 val artistsArray = jsonObject.optJSONArray("artists")
                 if (artistsArray != null && artistsArray.length() > 0) {
                     val firstArtist = artistsArray.getJSONObject(0)
-                    return firstArtist.optString("strArtistThumb", null)
+                    val thumb = firstArtist.optString("strArtistThumb", "").trim()
+                    return thumb.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
                 }
             }
         } catch (e: Exception) {

@@ -43,7 +43,6 @@ class AndroidAutoSearchHelperTest {
         val results = AndroidAutoSearchHelper.searchMediaItems(
             query = "pink floyd",
             artists = libraryArtists,
-            tracks = emptyList(),
             artistThumbnailProvider = { if (it == "Pink Floyd") "https://example.com/pf.jpg" else null }
         )
 
@@ -57,19 +56,26 @@ class AndroidAutoSearchHelperTest {
         assertEquals(MediaMetadata.MEDIA_TYPE_ARTIST, artistItem.mediaMetadata.mediaType)
         assertEquals(Uri.parse("https://example.com/pf.jpg"), artistItem.mediaMetadata.artworkUri)
         assertEquals("Artists", artistItem.mediaMetadata.extras?.getString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE))
+        assertEquals(
+            MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+            artistItem.mediaMetadata.extras?.getInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_SINGLE_ITEM)
+        )
 
         val albumIds = results.drop(1).map { it.mediaId }.toSet()
         assertEquals(setOf("album_10", "album_11"), albumIds)
         assertEquals("Albums", results[1].mediaMetadata.extras?.getString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE))
         assertEquals("Pink Floyd", results[1].mediaMetadata.subtitle)
+        assertEquals(
+            MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+            results[1].mediaMetadata.extras?.getInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_SINGLE_ITEM)
+        )
     }
 
     @Test
     fun `searchMediaItems matches album title and multi-word artist plus album queries`() {
         val byAlbum = AndroidAutoSearchHelper.searchMediaItems(
             query = "kind of blue",
-            artists = libraryArtists,
-            tracks = emptyList()
+            artists = libraryArtists
         )
         assertEquals(1, byAlbum.size)
         assertEquals("album_20", byAlbum[0].mediaId)
@@ -78,28 +84,33 @@ class AndroidAutoSearchHelperTest {
 
         val byCombined = AndroidAutoSearchHelper.searchMediaItems(
             query = "miles blue",
-            artists = libraryArtists,
-            tracks = emptyList()
+            artists = libraryArtists
         )
         assertEquals(1, byCombined.size)
         assertEquals("album_20", byCombined[0].mediaId)
     }
 
     @Test
-    fun `searchMediaItems includes matching songs under Songs group and ignores blank queries`() {
-        assertEquals(emptyList<Any>(), AndroidAutoSearchHelper.searchMediaItems("   ", libraryArtists, sampleTracks))
+    fun `searchMediaItems returns only artists and albums, ignores blank queries, and falls back for invalid artist thumbnails`() {
+        assertEquals(emptyList<Any>(), AndroidAutoSearchHelper.searchMediaItems("   ", libraryArtists))
 
-        val results = AndroidAutoSearchHelper.searchMediaItems(
+        // Song-only query ("So What") does not return individual tracks in Android Auto search
+        val songOnlyResults = AndroidAutoSearchHelper.searchMediaItems(
             query = "So What",
-            artists = libraryArtists,
-            tracks = sampleTracks
+            artists = libraryArtists
         )
-        assertEquals(1, results.size)
-        assertEquals("201", results[0].mediaId)
-        assertEquals("So What", results[0].mediaMetadata.title)
-        assertEquals("Songs", results[0].mediaMetadata.extras?.getString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE))
-        assertEquals(false, results[0].mediaMetadata.isBrowsable)
-        assertEquals(true, results[0].mediaMetadata.isPlayable)
+        assertTrue(songOnlyResults.isEmpty())
+
+        // Invalid "null" thumbnail falls back to first album art URI
+        val artistWithInvalidThumb = AndroidAutoSearchHelper.searchMediaItems(
+            query = "Miles Davis",
+            artists = libraryArtists,
+            artistThumbnailProvider = { "null" }
+        )
+        assertEquals(2, artistWithInvalidThumb.size)
+        assertEquals("artist_Miles Davis", artistWithInvalidThumb[0].mediaId)
+        assertEquals(kindOfBlue.artUri, artistWithInvalidThumb[0].mediaMetadata.artworkUri)
+        assertEquals("album_20", artistWithInvalidThumb[1].mediaId)
     }
 
     @Test

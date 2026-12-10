@@ -278,7 +278,7 @@ class PlaybackServiceTest {
         val result = future?.get()
         val items = result?.value
 
-        assertEquals(3, items?.size)
+        assertEquals(4, items?.size)
 
         assertEquals("recent_added", items?.get(0)?.mediaId)
         assertEquals("New", items?.get(0)?.mediaMetadata?.title)
@@ -290,10 +290,31 @@ class PlaybackServiceTest {
         assertEquals(true, items?.get(1)?.mediaMetadata?.isBrowsable)
         assertEquals(false, items?.get(1)?.mediaMetadata?.isPlayable)
 
-        assertEquals("all_albums", items?.get(2)?.mediaId)
-        assertEquals("All Albums", items?.get(2)?.mediaMetadata?.title)
+        assertEquals("all_artists", items?.get(2)?.mediaId)
+        assertEquals("Artists", items?.get(2)?.mediaMetadata?.title)
         assertEquals(true, items?.get(2)?.mediaMetadata?.isBrowsable)
         assertEquals(false, items?.get(2)?.mediaMetadata?.isPlayable)
+
+        assertEquals("all_albums", items?.get(3)?.mediaId)
+        assertEquals("All Albums", items?.get(3)?.mediaMetadata?.title)
+        assertEquals(true, items?.get(3)?.mediaMetadata?.isBrowsable)
+        assertEquals(false, items?.get(3)?.mediaMetadata?.isPlayable)
+
+        @Suppress("UNCHECKED_CAST")
+        val futureAllArtists = onGetChildrenMethod.invoke(
+            callback,
+            dummySession,
+            dummyController,
+            "all_artists",
+            0,
+            0,
+            null
+        ) as ListenableFuture<androidx.media3.session.LibraryResult<ImmutableList<MediaItem>>>?
+
+        val itemsAllArtists = futureAllArtists?.get()?.value
+        assertEquals(2, itemsAllArtists?.size)
+        assertEquals("artist_Artist B", itemsAllArtists?.get(0)?.mediaId)
+        assertEquals("artist_Artist A", itemsAllArtists?.get(1)?.mediaId)
 
         @Suppress("UNCHECKED_CAST")
         val futureAllAlbums = onGetChildrenMethod.invoke(
@@ -483,6 +504,22 @@ class PlaybackServiceTest {
         assertEquals("album_11", albumItems?.get(0)?.mediaId)
         assertEquals("Sketches of Spain", albumItems?.get(0)?.mediaMetadata?.title)
         assertEquals("Miles Davis", albumItems?.get(0)?.mediaMetadata?.subtitle)
+
+        // onGetLibraryRoot declares android.media.browse.SEARCH_SUPPORTED = true
+        val onGetRootMethod = callback::class.java.getDeclaredMethods().first { it.name == "onGetLibraryRoot" }
+        onGetRootMethod.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        val rootFuture = onGetRootMethod.invoke(
+            callback,
+            mockSession,
+            dummyController,
+            null
+        ) as ListenableFuture<androidx.media3.session.LibraryResult<MediaItem>>
+        val rootResult = rootFuture.get()
+        assertEquals(
+            true,
+            rootResult.params?.extras?.getBoolean("android.media.browse.SEARCH_SUPPORTED", false)
+        )
     }
 
     @Test

@@ -319,17 +319,14 @@ class PlaybackService : MediaLibraryService() {
     private fun performLibrarySearch(query: String): List<MediaItem> {
         val outputFolderUri = settingsManager.outputFolderUri
         val artists = libraryRepository.getLibrary(outputFolderUri)
-        val tracks = libraryRepository.searchTracks(query, outputFolderUri, limit = 25)
         return AndroidAutoSearchHelper.searchMediaItems(
             query = query,
             artists = artists,
-            tracks = tracks,
             artistThumbnailProvider = { artistName ->
                 libraryRepository.getArtistThumbnailUrl(artistName, outputFolderUri)
             },
             artistsGroupTitle = safeGetString(com.bitperfect.app.R.string.auto_search_group_artists, "Artists"),
-            albumsGroupTitle = safeGetString(com.bitperfect.app.R.string.auto_search_group_albums, "Albums"),
-            songsGroupTitle = safeGetString(com.bitperfect.app.R.string.auto_search_group_songs, "Songs")
+            albumsGroupTitle = safeGetString(com.bitperfect.app.R.string.auto_search_group_albums, "Albums")
         )
     }
 
@@ -367,6 +364,7 @@ class PlaybackService : MediaLibraryService() {
             params: LibraryParams?
         ): ListenableFuture<LibraryResult<MediaItem>> {
             val rootExtras = Bundle().apply {
+                putBoolean("android.media.browse.SEARCH_SUPPORTED", true)
                 putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
                 putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
             }
@@ -508,6 +506,18 @@ class PlaybackService : MediaLibraryService() {
                         )
                         .build()
 
+                    val allArtistsItem = MediaItem.Builder()
+                        .setMediaId("all_artists")
+                        .setMediaMetadata(
+                            MediaMetadata.Builder()
+                                .setTitle(safeGetString(com.bitperfect.app.R.string.auto_search_group_artists, "Artists"))
+                                .setIsBrowsable(true)
+                                .setIsPlayable(false)
+                                .setExtras(folderExtras)
+                                .build()
+                        )
+                        .build()
+
                     val allAlbumsItem = MediaItem.Builder()
                         .setMediaId("all_albums")
                         .setMediaMetadata(
@@ -520,7 +530,7 @@ class PlaybackService : MediaLibraryService() {
                         )
                         .build()
 
-                    listOf(recentlyAddedItem, recentAlbumsItem, allAlbumsItem)
+                    listOf(recentlyAddedItem, recentAlbumsItem, allArtistsItem, allAlbumsItem)
                 }
                 "recent_added" -> {
                     val recentAddedAlbums = libraryRepository.getLatestRippedAlbums(outputFolderUri)
@@ -579,6 +589,15 @@ class PlaybackService : MediaLibraryService() {
                     }
                     recentlyPlayedItems
                 }
+                "all_artists" -> {
+                    val artists = libraryRepository.getLibrary(outputFolderUri)
+                    artists.map { artist ->
+                        val thumbnailUrl = libraryRepository.getArtistThumbnailUrl(artist.name, outputFolderUri)
+                        val artworkUri = thumbnailUrl?.let { android.net.Uri.parse(it) }
+                            ?: artist.albums.firstOrNull()?.artUri
+                        AndroidAutoSearchHelper.buildArtistMediaItem(artist, artworkUri)
+                    }
+                }
                 "all_albums" -> {
                     val artists = libraryRepository.getLibrary(outputFolderUri)
                     val allAlbums = artists.flatMap { artist ->
@@ -602,7 +621,7 @@ class PlaybackService : MediaLibraryService() {
                             val artistName = parentId.removePrefix("artist_")
                             val artists = libraryRepository.getLibrary(outputFolderUri)
                             val artistInfo = artists.find { it.name == artistName }
-                            artistInfo?.albums?.map { album ->
+                            artistInfo?.albums?.sortedBy { it.title.lowercase() }?.map { album ->
                                 AndroidAutoSearchHelper.buildAlbumMediaItem(artistInfo.name, album)
                             } ?: emptyList()
                         }
@@ -628,7 +647,7 @@ class PlaybackService : MediaLibraryService() {
                     }
                     LibraryParams.Builder().setExtras(listExtras).build()
                 }
-                parentId == "root" || parentId == "recent_added" || parentId == "recent_albums" || parentId == "all_albums" || parentId.startsWith("artist_") -> {
+                parentId == "root" || parentId == "recent_added" || parentId == "recent_albums" || parentId == "all_artists" || parentId == "all_albums" || parentId.startsWith("artist_") -> {
                     val styleExtras = Bundle().apply {
                         putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
                         putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM)
