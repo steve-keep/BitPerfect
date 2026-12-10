@@ -226,4 +226,89 @@ class LibraryRepositoryTest {
         assertEquals(true, inAppModel!!.startsWith("file://"))
         assertEquals("https://example.com/Nina_Simone.jpg", repoWithCache.getArtistThumbnailUrl("Nina Simone", null))
     }
+
+    @Test
+    fun readFlacFileMetadata_lightweightParserExtractsStreamInfoAndVorbisCommentsWhileSkippingPictureBlock() {
+        val flacFile = File(tempDir, "synthetic_with_cover.flac")
+        val baos = java.io.ByteArrayOutputStream()
+
+        // "fLaC" magic header
+        baos.write("fLaC".toByteArray(Charsets.US_ASCII))
+
+        // Block 0: STREAMINFO (not last, 34 bytes) -> 44100 Hz, 2 channels, 16-bit, 441000 samples (10s)
+        baos.write(byteArrayOf(0x00, 0x00, 0x00, 34))
+        val streamInfo = ByteArray(34)
+        // bytes 10..17: 20-bit sample rate (44100 = 0x0AC44), 3-bit channels-1 (1), 5-bit bps-1 (15 = 0b01111), 36-bit samples (441000 = 0x6BAA8)
+        streamInfo[10] = 0x0A
+        streamInfo[11] = 0xC4.toByte()
+        streamInfo[12] = 0x42 // high nibble 4, channels-1 = 1 (001), bps high bit 0 -> 0100_0010
+        streamInfo[13] = 0xF0.toByte() // bps low 4 bits = 1111 (15+1=16), samples top nibble = 0
+        streamInfo[14] = 0x00
+        streamInfo[15] = 0x06
+        streamInfo[16] = 0xBA.toByte()
+        streamInfo[17] = 0xA8.toByte()
+        baos.write(streamInfo)
+
+        // Block 6: large PICTURE block (256 KB dummy artwork, not last)
+        val pictureSize = 256 * 1024
+        baos.write(
+            byteArrayOf(
+                0x06,
+                ((pictureSize ushr 16) and 0xFF).toByte(),
+                ((pictureSize ushr 8) and 0xFF).toByte(),
+                (pictureSize and 0xFF).toByte()
+            )
+        )
+        baos.write(ByteArray(pictureSize))
+
+        // Block 4: VORBIS_COMMENT (last metadata block, 0x80 | 4 = 0x84)
+        val vorbisBaos = java.io.ByteArrayOutputStream()
+        fun writeLeInt(out: java.io.ByteArrayOutputStream, value: Int) {
+            out.write(value and 0xFF)
+            out.write((value ushr 8) and 0xFF)
+            out.write((value ushr 16) and 0xFF)
+            out.write((value ushr 24) and 0xFF)
+        }
+        val vendor = "CDPocket Test".toByteArray(Charsets.UTF_8)
+        writeLeInt(vorbisBaos, vendor.size)
+        vorbisBaos.write(vendor)
+        val comments = listOf(
+            "TITLE=So What",
+            "ARTIST=Miles Davis",
+            "ALBUM=Kind of Blue",
+            "DATE=1959",
+            "GENRE=Jazz"
+        )
+        writeLeInt(vorbisBaos, comments.size)
+        comments.forEach { comment ->
+            val encoded = comment.toByteArray(Charsets.UTF_8)
+            writeLeInt(vorbisBaos, encoded.size)
+            vorbisBaos.write(encoded)
+        }
+        val vorbisBytes = vorbisBaos.toByteArray()
+        baos.write(
+            byteArrayOf(
+                0x84.toByte(),
+                ((vorbisBytes.size ushr 16) and 0xFF).toByte(),
+                ((vorbisBytes.size ushr 8) and 0xFF).toByte(),
+                (vorbisBytes.size and 0xFF).toByte()
+            )
+        )
+        vorbisBaos.writeTo(baos)
+
+        // Simulated audio frame payload (~1_000_000 bytes for bitrate calculation)
+        baos.write(ByteArray(1_000_000))
+        flacFile.writeBytes(baos.toByteArray())
+
+        val metadata = repository.readFlacFileMetadata(flacFile.absolutePath)
+        assertEquals("FLAC 16 bits", metadata.format)
+        assertEquals(16, metadata.bitsPerSample)
+        assertEquals(44100, metadata.sampleRateHz)
+        assertEquals("800", metadata.bitrateKbps)
+        assertEquals("So What", metadata.tags["TITLE"])
+        assertEquals("Miles Davis", metadata.tags["ARTIST"])
+        assertEquals("Kind of Blue", metadata.tags["ALBUM"])
+        assertEquals("1959", metadata.tags["DATE"])
+        assertEquals("Jazz", metadata.tags["GENRE"])
+    }
 }

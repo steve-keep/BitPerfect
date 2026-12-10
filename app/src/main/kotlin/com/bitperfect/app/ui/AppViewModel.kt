@@ -1635,13 +1635,21 @@ open class AppViewModel(
 
     }
 
+    internal var exportTimeoutMs: Long = 120_000L
+
+    internal fun cancelExportMetadata() {
+        exportMetadataJob?.cancel()
+    }
+
     open fun exportLibraryMetadata() {
         if (exportMetadataJob?.isActive == true) return
 
         exportMetadataJob = viewModelScope.launch(ioDispatcher) {
             _libraryExportState.value = com.bitperfect.app.library.LibraryMetadataExportState.Exporting
+            var worker: kotlinx.coroutines.Deferred<com.bitperfect.app.library.LibraryMetadataExportResult?>? = null
             try {
-                val sampleFallback = previewSampleData ?: if (enablePreviewSampleLibrary && settingsManager.outputFolderUri.isNullOrBlank()) {
+                val folderUri = settingsManager.outputFolderUri
+                val sampleFallback = previewSampleData ?: if (enablePreviewSampleLibrary && folderUri.isNullOrBlank()) {
                     com.bitperfect.app.library.PreviewSampleLibrary.build(getApplication()).also {
                         previewSampleData = it
                     }
@@ -1649,15 +1657,24 @@ open class AppViewModel(
                     null
                 }
 
-                val result = libraryMetadataExporter.exportToDeviceDownloads(
-                    outputFolderUriString = settingsManager.outputFolderUri,
-                    previewSampleData = sampleFallback
-                )
+                val activeWorker = viewModelScope.async(ioDispatcher) {
+                    kotlinx.coroutines.runInterruptible {
+                        libraryMetadataExporter.exportToDeviceDownloads(
+                            outputFolderUriString = folderUri,
+                            previewSampleData = sampleFallback
+                        )
+                    }
+                }
+                worker = activeWorker
+
+                val result = kotlinx.coroutines.withTimeout(exportTimeoutMs) {
+                    activeWorker.await()
+                }
 
                 if (result == null) {
                     val emptyMsg = "No music library tracks found to export"
                     _libraryExportState.value = com.bitperfect.app.library.LibraryMetadataExportState.Error(emptyMsg)
-                    _uiEvent.emit(emptyMsg)
+                    _uiEvent.tryEmit(emptyMsg)
                 } else {
                     _libraryExportState.value = com.bitperfect.app.library.LibraryMetadataExportState.Success(
                         fileName = result.fileName,
@@ -1666,13 +1683,30 @@ open class AppViewModel(
                         albumCount = result.albumCount,
                         trackCount = result.trackCount
                     )
-                    _uiEvent.emit("Downloaded ${result.fileName} (${result.trackCount} tracks) to Downloads")
+                    _uiEvent.tryEmit("Downloaded ${result.fileName} (${result.trackCount} tracks) to Downloads")
                 }
-            } catch (e: Exception) {
-                com.bitperfect.core.utils.AppLogger.e("AppViewModel", "Failed exporting library metadata: ${e.message}", e)
-                val errMsg = "Failed to export library metadata: ${e.message ?: "Unknown error"}"
+            } catch (_: kotlinx.coroutines.TimeoutCancellationException) {
+                com.bitperfect.core.utils.AppLogger.e("AppViewModel", "Library metadata export timed out after ${exportTimeoutMs}ms")
+                val timeoutMsg = "Library metadata export timed out. Please try again."
+                _libraryExportState.value = com.bitperfect.app.library.LibraryMetadataExportState.Error(timeoutMsg)
+                _uiEvent.tryEmit(timeoutMsg)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                if (_libraryExportState.value is com.bitperfect.app.library.LibraryMetadataExportState.Exporting) {
+                    _libraryExportState.value = com.bitperfect.app.library.LibraryMetadataExportState.Idle
+                }
+                throw e
+            } catch (t: Throwable) {
+                com.bitperfect.core.utils.AppLogger.e("AppViewModel", "Failed exporting library metadata: ${t.message}", t)
+                val errMsg = "Failed to export library metadata: ${t.message ?: t::class.java.simpleName}"
                 _libraryExportState.value = com.bitperfect.app.library.LibraryMetadataExportState.Error(errMsg)
-                _uiEvent.emit(errMsg)
+                _uiEvent.tryEmit(errMsg)
+            } finally {
+                if (worker?.isActive == true) {
+                    worker.cancel()
+                }
+                if (_libraryExportState.value is com.bitperfect.app.library.LibraryMetadataExportState.Exporting) {
+                    _libraryExportState.value = com.bitperfect.app.library.LibraryMetadataExportState.Idle
+                }
             }
         }
     }

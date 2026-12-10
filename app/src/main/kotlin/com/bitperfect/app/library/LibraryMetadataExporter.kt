@@ -53,7 +53,7 @@ class MediaStoreDownloadsWriter(private val context: Context) : DownloadsFileWri
             val publishValues = ContentValues().apply {
                 put(MediaStore.MediaColumns.IS_PENDING, 0)
             }
-            resolver.update(uri, publishValues, null, null)
+            runCatching { resolver.update(uri, publishValues, null, null) }
             return uri
         } catch (t: Throwable) {
             runCatching { resolver.delete(uri, null, null) }
@@ -176,6 +176,9 @@ open class LibraryMetadataExporter(
         val artistsJsonArray = JSONArray()
 
         for (artist in artists) {
+            if (Thread.currentThread().isInterrupted) {
+                throw InterruptedException("Library metadata export cancelled")
+            }
             val artistKey = artist.name.trim().lowercase(Locale.ROOT)
             val artistsJsonEntry = artistsJsonIndex[artistKey]
             val artistFolderName = artist.name.replace("/", "_")
@@ -195,7 +198,7 @@ open class LibraryMetadataExporter(
             } else {
                 val safDetails = readArtistJsonDetails(artistDirChildren["artist.json"])
                 val cached = runCatching {
-                    libraryRepository.getCachedArtistMetadata(artist.name, outputFolderUriString)
+                    libraryRepository.getCachedArtistMetadata(artist.name, null)
                 }.getOrNull()
                 if (safDetails != null || cached != null) {
                     AudioDbArtistDetails(
@@ -261,12 +264,19 @@ open class LibraryMetadataExporter(
 
                 val tracksJsonArray = JSONArray()
                 for (track in sortedTracks) {
+                    if (Thread.currentThread().isInterrupted) {
+                        throw InterruptedException("Library metadata export cancelled")
+                    }
                     totalTracks++
                     artistTrackCount++
                     albumDurationMs += track.durationMs
                     totalDurationMs += track.durationMs
 
-                    val flacMetadata = readTrackMetadata(track)
+                    val flacMetadata = if (usePreview || (track.dataPath.isNullOrBlank() && track.id <= 0L)) {
+                        FlacFileMetadata()
+                    } else {
+                        readTrackMetadata(track)
+                    }
                     val tags = flacMetadata.tags
 
                     tags["GENRE"]?.let { albumGenres.add(it) }
@@ -284,6 +294,7 @@ open class LibraryMetadataExporter(
                         resolveAlbumRipRecord(
                             track = track,
                             albumTitle = album.title,
+                            currentArtistDirName = artistDir?.name,
                             rootChildrenByName = rootChildrenByName,
                             artistDirChildren = artistDirChildren,
                             cache = albumRipCache
@@ -453,7 +464,12 @@ open class LibraryMetadataExporter(
         previewSampleData: PreviewSampleLibraryData? = null
     ): LibraryMetadataExportResult? {
         val (rootJson, meta) = buildExportJson(outputFolderUriString, previewSampleData) ?: return null
-        val bytes = rootJson.toString(2).toByteArray(Charsets.UTF_8)
+        val jsonText = if (meta.trackCount > COMPACT_JSON_TRACK_THRESHOLD) {
+            rootJson.toString()
+        } else {
+            rootJson.toString(2)
+        }
+        val bytes = jsonText.toByteArray(Charsets.UTF_8)
         val savedUri = downloadsWriter.writeToDownloads(
             fileName = meta.fileName,
             mimeType = "application/json",
@@ -465,11 +481,9 @@ open class LibraryMetadataExporter(
     private fun readTrackMetadata(track: TrackInfo): FlacFileMetadata {
         val dataPath = track.dataPath
         if (!dataPath.isNullOrBlank()) {
-            val fileMeta = libraryRepository.readFlacFileMetadata(dataPath)
-            if (fileMeta.tags.isNotEmpty() || fileMeta.format != null) {
-                return fileMeta
-            }
+            return libraryRepository.readFlacFileMetadata(dataPath)
         }
+        if (track.id <= 0L) return FlacFileMetadata()
         val fallbackTags = runCatching { libraryRepository.getTrackFlacTags(track.id) }.getOrNull().orEmpty()
         return FlacFileMetadata(tags = fallbackTags)
     }
@@ -477,6 +491,7 @@ open class LibraryMetadataExporter(
     private fun resolveAlbumRipRecord(
         track: TrackInfo,
         albumTitle: String,
+        currentArtistDirName: String?,
         rootChildrenByName: Map<String, DocumentFile>,
         artistDirChildren: Map<String, DocumentFile>,
         cache: MutableMap<String, AlbumRipRecord>
@@ -489,8 +504,16 @@ open class LibraryMetadataExporter(
             if (!albumFolderName.isNullOrBlank() && !artistFolderName.isNullOrBlank()) {
                 val cacheKey = "$artistFolderName/$albumFolderName"
                 return cache.getOrPut(cacheKey) {
-                    val artistDoc = rootChildrenByName[artistFolderName]
-                    val albumDoc = artistDoc?.findFile(albumFolderName)
+                    val albumDoc = if (currentArtistDirName != null &&
+                        currentArtistDirName.equals(artistFolderName, ignoreCase = true)
+                    ) {
+                        artistDirChildren[albumFolderName]
+                            ?: artistDirChildren.entries.firstOrNull {
+                                it.key.equals(albumFolderName, ignoreCase = true)
+                            }?.value
+                    } else {
+                        rootChildrenByName[artistFolderName]?.findFile(albumFolderName)
+                    }
                     readAlbumJsonl(albumDoc)
                 }
             }
@@ -821,6 +844,7 @@ open class LibraryMetadataExporter(
         private const val TAG = "LibraryMetadataExporter"
         const val SCHEMA_VERSION = "cdpocket.library.metadata.v1"
         private const val MAX_RECENT_PLAYS = 25
+        private const val COMPACT_JSON_TRACK_THRESHOLD = 200
 
         private val FILE_TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss", Locale.US)
             .withZone(ZoneOffset.UTC)

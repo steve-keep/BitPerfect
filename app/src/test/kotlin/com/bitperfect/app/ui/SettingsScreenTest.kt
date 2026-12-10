@@ -411,4 +411,43 @@ class SettingsScreenTest {
         composeTestRule.onNodeWithText("Downloaded cdpocket-library-metadata-20251210-104000.json (42 tracks) to Downloads")
             .assertIsDisplayed()
     }
+
+    @Test
+    fun verifyExportLibraryMetadataErrorStateHidesProgressAndReEnablesRetry() {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val exportFlow = kotlinx.coroutines.flow.MutableStateFlow<com.bitperfect.app.library.LibraryMetadataExportState>(
+            com.bitperfect.app.library.LibraryMetadataExportState.Exporting
+        )
+        val mockViewModel = org.mockito.Mockito.mock(AppViewModel::class.java)
+        org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(
+            kotlinx.coroutines.flow.MutableStateFlow(com.bitperfect.app.usb.DriveStatus.NoDrive)
+        )
+        org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.discMetadata).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.libraryExportState).thenReturn(exportFlow)
+
+        composeTestRule.setContent {
+            SettingsScreen(
+                settingsManager = SettingsManager(application),
+                driveOffsetRepository = DriveOffsetRepository(application),
+                viewModel = mockViewModel,
+                onCalibrateOffsetClick = {}
+            )
+        }
+
+        composeTestRule.onNodeWithTag("settings_list")
+            .performScrollToNode(hasTestTag("export_library_metadata_button"))
+        composeTestRule.onNodeWithTag("export_library_metadata_progress").assertIsDisplayed()
+
+        exportFlow.value = com.bitperfect.app.library.LibraryMetadataExportState.Error(
+            "Library metadata export timed out. Please try again."
+        )
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("export_library_metadata_progress").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Library metadata export timed out. Please try again.").assertIsDisplayed()
+
+        composeTestRule.onNodeWithTag("export_library_metadata_button").performClick()
+        org.mockito.Mockito.verify(mockViewModel).exportLibraryMetadata()
+    }
 }

@@ -29,6 +29,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import org.junit.runner.RunWith
 import org.mockito.Mockito.any
+import org.mockito.Mockito.anyLong
+import org.mockito.Mockito.anyString
 import org.mockito.Mockito.eq
 import org.mockito.Mockito.mock
 import org.mockito.Mockito.never
@@ -251,6 +253,8 @@ class LibraryMetadataExporterTest {
         val tags = trackJson.getJSONObject("tags")
         assertEquals("Miles Davis", tags.getString("COMPOSER"))
         assertEquals("1959", tags.getString("DATE"))
+        verify(mockRepo).getCachedArtistMetadata("Miles Davis", null)
+        verify(mockRepo, never()).getCachedArtistMetadata("Miles Davis", folderUri)
     }
 
     @Test
@@ -279,6 +283,8 @@ class LibraryMetadataExporterTest {
         assertEquals(sampleData.artists.size, rootJson.getJSONArray("artists").length())
         val firstArtist = rootJson.getJSONArray("artists").getJSONObject(0)
         assertTrue(firstArtist.getString("biography").isNotBlank())
+        verify(mockRepo, never()).getTrackFlacTags(anyLong())
+        verify(mockRepo, never()).readFlacFileMetadata(anyString())
     }
 
     @Test
@@ -353,5 +359,183 @@ class LibraryMetadataExporterTest {
 
         val message = eventDeferred.await()
         assertTrue(message.contains("cdpocket-library-metadata-20251210-104000.json"))
+    }
+
+    @Test
+    fun `MediaStoreDownloadsWriter returns written uri even when publish update throws`() {
+        val mockResolver = mock(ContentResolver::class.java)
+        val mockContext = mock(android.content.Context::class.java)
+        `when`(mockContext.contentResolver).thenReturn(mockResolver)
+
+        val expectedUri = Uri.parse("content://media/external/downloads/124")
+        val outStream = ByteArrayOutputStream()
+        `when`(mockResolver.insert(eq(MediaStore.Downloads.EXTERNAL_CONTENT_URI), any(ContentValues::class.java)))
+            .thenReturn(expectedUri)
+        `when`(mockResolver.openOutputStream(expectedUri)).thenReturn(outStream)
+        `when`(mockResolver.update(eq(expectedUri), any(ContentValues::class.java), eq(null), eq(null)))
+            .thenThrow(IllegalStateException("Provider quirk"))
+
+        val payload = "{\"ok\":true}".toByteArray(Charsets.UTF_8)
+        val writer = MediaStoreDownloadsWriter(mockContext)
+        val actualUri = writer.writeToDownloads("cdpocket-library-metadata.json", "application/json", payload)
+
+        assertEquals(expectedUri, actualUri)
+        verify(mockResolver, never()).delete(eq(expectedUri), eq(null), eq(null))
+    }
+
+    @Test
+    fun `AppViewModel exportLibraryMetadata catches OutOfMemoryError transitions to Error and allows retry`() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val mockPlayer = createBasicMockPlayer()
+        val mockLibraryRepo = mock(LibraryRepository::class.java)
+        `when`(mockLibraryRepo.getLibrary(null)).thenReturn(emptyList())
+        `when`(mockLibraryRepo.onLibraryUpdated).thenReturn(kotlinx.coroutines.flow.MutableSharedFlow())
+
+        val expectedResult = LibraryMetadataExportResult(
+            fileName = "cdpocket-library-metadata-retry.json",
+            savedUri = Uri.parse("content://media/external/downloads/88"),
+            artistCount = 2,
+            albumCount = 3,
+            trackCount = 25
+        )
+        val mockExporter = mock(LibraryMetadataExporter::class.java)
+        `when`(mockExporter.exportToDeviceDownloads(null, null))
+            .thenThrow(OutOfMemoryError("Heap exhausted while parsing tags"))
+            .thenReturn(expectedResult)
+
+        val viewModel = AppViewModel(
+            application = application,
+            playerRepository = mockPlayer,
+            outputRepository = com.bitperfect.app.ui.fakeOutputRepository(application, mockPlayer),
+            libraryRepository = mockLibraryRepo,
+            ioDispatcher = dispatcher,
+            enablePreviewSampleLibrary = false,
+            libraryMetadataExporter = mockExporter
+        )
+
+        viewModel.exportLibraryMetadata()
+        advanceUntilIdle()
+
+        val errorState = viewModel.libraryExportState.value
+        assertTrue(errorState is LibraryMetadataExportState.Error)
+        assertTrue((errorState as LibraryMetadataExportState.Error).message.contains("Heap exhausted"))
+
+        // Verify retry works once out of Exporting state
+        viewModel.exportLibraryMetadata()
+        advanceUntilIdle()
+
+        val successState = viewModel.libraryExportState.value
+        assertTrue(successState is LibraryMetadataExportState.Success)
+        assertEquals("cdpocket-library-metadata-retry.json", (successState as LibraryMetadataExportState.Success).fileName)
+    }
+
+    @Test
+    fun `AppViewModel exportLibraryMetadata transitions to Error when export times out`() = kotlinx.coroutines.runBlocking {
+        val mockPlayer = createBasicMockPlayer()
+        val mockLibraryRepo = mock(LibraryRepository::class.java)
+        `when`(mockLibraryRepo.getLibrary(null)).thenReturn(emptyList())
+        `when`(mockLibraryRepo.onLibraryUpdated).thenReturn(kotlinx.coroutines.flow.MutableSharedFlow())
+
+        val blockLatch = java.util.concurrent.CountDownLatch(1)
+        val mockExporter = mock(LibraryMetadataExporter::class.java)
+        `when`(mockExporter.exportToDeviceDownloads(null, null)).thenAnswer {
+            try {
+                blockLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+            }
+            null
+        }
+
+        val viewModel = AppViewModel(
+            application = application,
+            playerRepository = mockPlayer,
+            outputRepository = com.bitperfect.app.ui.fakeOutputRepository(application, mockPlayer),
+            libraryRepository = mockLibraryRepo,
+            ioDispatcher = kotlinx.coroutines.Dispatchers.IO,
+            enablePreviewSampleLibrary = false,
+            libraryMetadataExporter = mockExporter
+        ).apply {
+            exportTimeoutMs = 50L
+        }
+
+        try {
+            viewModel.exportLibraryMetadata()
+
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (viewModel.libraryExportState.value !is LibraryMetadataExportState.Error &&
+                System.currentTimeMillis() < deadline
+            ) {
+                kotlinx.coroutines.delay(20L)
+            }
+
+            val state = viewModel.libraryExportState.value
+            assertTrue("Expected Error after timeout, got $state", state is LibraryMetadataExportState.Error)
+            assertTrue((state as LibraryMetadataExportState.Error).message.contains("timed out", ignoreCase = true))
+        } finally {
+            blockLatch.countDown()
+        }
+    }
+
+    @Test
+    fun `AppViewModel exportLibraryMetadata resets Exporting to Idle when cancelled mid-flight`() = kotlinx.coroutines.runBlocking {
+        val mockPlayer = createBasicMockPlayer()
+        val mockLibraryRepo = mock(LibraryRepository::class.java)
+        `when`(mockLibraryRepo.getLibrary(null)).thenReturn(emptyList())
+        `when`(mockLibraryRepo.onLibraryUpdated).thenReturn(kotlinx.coroutines.flow.MutableSharedFlow())
+
+        val startedLatch = java.util.concurrent.CountDownLatch(1)
+        val blockLatch = java.util.concurrent.CountDownLatch(1)
+        val mockExporter = mock(LibraryMetadataExporter::class.java)
+        `when`(mockExporter.exportToDeviceDownloads(null, null)).thenAnswer {
+            startedLatch.countDown()
+            try {
+                blockLatch.await(5, java.util.concurrent.TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+            }
+            null
+        }
+
+        val viewModel = AppViewModel(
+            application = application,
+            playerRepository = mockPlayer,
+            outputRepository = com.bitperfect.app.ui.fakeOutputRepository(application, mockPlayer),
+            libraryRepository = mockLibraryRepo,
+            ioDispatcher = kotlinx.coroutines.Dispatchers.IO,
+            enablePreviewSampleLibrary = false,
+            libraryMetadataExporter = mockExporter
+        )
+
+        try {
+            viewModel.exportLibraryMetadata()
+            assertTrue(startedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(viewModel.libraryExportState.value is LibraryMetadataExportState.Exporting)
+
+            viewModel.cancelExportMetadata()
+
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (viewModel.libraryExportState.value is LibraryMetadataExportState.Exporting &&
+                System.currentTimeMillis() < deadline
+            ) {
+                kotlinx.coroutines.delay(20L)
+            }
+
+            assertEquals(LibraryMetadataExportState.Idle, viewModel.libraryExportState.value)
+        } finally {
+            blockLatch.countDown()
+        }
+    }
+
+    private fun createBasicMockPlayer(): PlayerRepository {
+        val mockPlayer = mock(PlayerRepository::class.java)
+        `when`(mockPlayer.isPlaying).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(false))
+        `when`(mockPlayer.currentMediaId).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        `when`(mockPlayer.currentIndex).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(0))
+        `when`(mockPlayer.currentTimeline).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(emptyList()))
+        `when`(mockPlayer.currentTrackTitle).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        `when`(mockPlayer.currentTrackArtist).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        `when`(mockPlayer.currentAlbumArtUri).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        `when`(mockPlayer.positionMs).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(0L))
+        `when`(mockPlayer.onRecentlyPlayedUpdated).thenReturn(kotlinx.coroutines.flow.MutableSharedFlow())
+        return mockPlayer
     }
 }

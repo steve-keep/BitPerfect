@@ -171,6 +171,8 @@ open class LibraryRepository(
         val file = File(filePath)
         if (!file.exists()) return FlacFileMetadata()
 
+        readFlacHeaderLightweight(file)?.let { return it }
+
         return try {
             val f = AudioFileIO.read(file)
             val tag = f.tag
@@ -181,7 +183,7 @@ open class LibraryRepository(
                 val it = vorbis.fields
                 while (it.hasNext()) {
                     val field = it.next()
-                    val key = field.id.uppercase()
+                    val key = field.id.uppercase(java.util.Locale.ROOT)
                     val value = field.toString()
                     if (value.isNotBlank()) {
                         tagMap[key] = value
@@ -191,7 +193,7 @@ open class LibraryRepository(
                 val it = tag.fields
                 while (it.hasNext()) {
                     val field = it.next()
-                    val key = field.id.uppercase()
+                    val key = field.id.uppercase(java.util.Locale.ROOT)
                     val value = field.toString()
                     if (value.isNotBlank()) {
                         tagMap[key] = value
@@ -207,9 +209,176 @@ open class LibraryRepository(
                 sampleRateHz = header?.sampleRateAsNumber?.takeIf { it > 0 },
                 bitrateKbps = header?.bitRate?.takeIf { it.isNotBlank() }
             )
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
+            AppLogger.w("LibraryRepository", "Failed reading audio metadata for $filePath: ${t.message}")
             FlacFileMetadata()
         }
+    }
+
+    internal fun readFlacHeaderLightweight(file: File): FlacFileMetadata? {
+        if (!file.isFile || !file.canRead()) return null
+        return try {
+            java.io.BufferedInputStream(java.io.FileInputStream(file), 8192).use { input ->
+                val magic = ByteArray(4)
+                if (!readFully(input, magic, 4)) return null
+                if (magic[0] != 0x66.toByte() || magic[1] != 0x4C.toByte() ||
+                    magic[2] != 0x61.toByte() || magic[3] != 0x43.toByte()
+                ) {
+                    return null
+                }
+
+                var headerBytesRead = 4L
+                var sampleRateHz: Int? = null
+                var bitsPerSample: Int? = null
+                var totalSamples = 0L
+                val tagMap = mutableMapOf<String, String>()
+                val blockHeader = ByteArray(4)
+
+                for (blockIndex in 0 until MAX_FLAC_METADATA_BLOCKS) {
+                    if (!readFully(input, blockHeader, 4)) break
+                    val isLast = (blockHeader[0].toInt() and 0x80) != 0
+                    val blockType = blockHeader[0].toInt() and 0x7F
+                    val blockLength = ((blockHeader[1].toInt() and 0xFF) shl 16) or
+                        ((blockHeader[2].toInt() and 0xFF) shl 8) or
+                        (blockHeader[3].toInt() and 0xFF)
+                    headerBytesRead += 4L + blockLength
+
+                    when (blockType) {
+                        FLAC_BLOCK_STREAMINFO -> {
+                            val toRead = minOf(blockLength, 34)
+                            if (toRead > 0) {
+                                val streamInfo = ByteArray(toRead)
+                                if (!readFully(input, streamInfo, toRead)) break
+                                if (toRead >= 18) {
+                                    val sr = ((streamInfo[10].toInt() and 0xFF) shl 12) or
+                                        ((streamInfo[11].toInt() and 0xFF) shl 4) or
+                                        ((streamInfo[12].toInt() and 0xF0) ushr 4)
+                                    val bps = (((streamInfo[12].toInt() and 0x01) shl 4) or
+                                        ((streamInfo[13].toInt() and 0xF0) ushr 4)) + 1
+                                    val samples = ((streamInfo[13].toLong() and 0x0F) shl 32) or
+                                        ((streamInfo[14].toLong() and 0xFF) shl 24) or
+                                        ((streamInfo[15].toLong() and 0xFF) shl 16) or
+                                        ((streamInfo[16].toLong() and 0xFF) shl 8) or
+                                        (streamInfo[17].toLong() and 0xFF)
+                                    if (sr > 0) sampleRateHz = sr
+                                    if (bps > 0) bitsPerSample = bps
+                                    if (samples > 0L) totalSamples = samples
+                                }
+                            }
+                            if (blockLength > toRead && !skipFully(input, (blockLength - toRead).toLong())) break
+                        }
+                        FLAC_BLOCK_VORBIS_COMMENT -> {
+                            if (blockLength in 8..MAX_VORBIS_COMMENT_BYTES) {
+                                val commentBytes = ByteArray(blockLength)
+                                if (!readFully(input, commentBytes, blockLength)) break
+                                parseVorbisCommentBlock(commentBytes, tagMap)
+                            } else if (!skipFully(input, blockLength.toLong())) {
+                                break
+                            }
+                        }
+                        else -> {
+                            if (!skipFully(input, blockLength.toLong())) break
+                        }
+                    }
+
+                    if (isLast) break
+                }
+
+                val bitrateKbps = if (sampleRateHz != null && sampleRateHz > 0 && totalSamples > 0L) {
+                    val audioBytes = (file.length() - headerBytesRead).coerceAtLeast(0L)
+                    val durationSec = totalSamples.toDouble() / sampleRateHz.toDouble()
+                    if (audioBytes > 0L && durationSec > 0.0) {
+                        kotlin.math.round((audioBytes * 8.0) / 1000.0 / durationSec)
+                            .toInt()
+                            .takeIf { it > 0 }
+                            ?.toString()
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+
+                FlacFileMetadata(
+                    tags = tagMap,
+                    format = bitsPerSample?.let { "FLAC $it bits" } ?: "FLAC",
+                    bitsPerSample = bitsPerSample,
+                    sampleRateHz = sampleRateHz,
+                    bitrateKbps = bitrateKbps
+                )
+            }
+        } catch (t: Throwable) {
+            AppLogger.w("LibraryRepository", "Lightweight FLAC parse failed for ${file.name}: ${t.message}")
+            null
+        }
+    }
+
+    private fun parseVorbisCommentBlock(bytes: ByteArray, outTags: MutableMap<String, String>) {
+        if (bytes.size < 8) return
+        val vendorLen = readLittleEndianInt(bytes, 0)
+        if (vendorLen < 0 || 8L + vendorLen > bytes.size) return
+        var offset = 4 + vendorLen
+        if (offset + 4 > bytes.size) return
+        val commentCount = readLittleEndianInt(bytes, offset)
+        offset += 4
+        if (commentCount <= 0) return
+
+        val cappedCount = minOf(commentCount, MAX_VORBIS_COMMENTS)
+        for (i in 0 until cappedCount) {
+            if (offset + 4 > bytes.size) break
+            val len = readLittleEndianInt(bytes, offset)
+            offset += 4
+            if (len < 0 || offset.toLong() + len > bytes.size) break
+            val entry = String(bytes, offset, len, Charsets.UTF_8)
+            offset += len
+            val eqIndex = entry.indexOf('=')
+            if (eqIndex > 0) {
+                val key = entry.substring(0, eqIndex).trim().uppercase(java.util.Locale.ROOT)
+                val value = entry.substring(eqIndex + 1)
+                if (key.isNotEmpty() && value.isNotBlank()) {
+                    outTags[key] = value
+                }
+            }
+        }
+    }
+
+    private fun readLittleEndianInt(bytes: ByteArray, offset: Int): Int {
+        return (bytes[offset].toInt() and 0xFF) or
+            ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+            ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+            ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+    }
+
+    private fun readFully(input: java.io.InputStream, buffer: ByteArray, length: Int): Boolean {
+        var totalRead = 0
+        while (totalRead < length) {
+            val read = input.read(buffer, totalRead, length - totalRead)
+            if (read < 0) return false
+            totalRead += read
+        }
+        return true
+    }
+
+    private fun skipFully(input: java.io.InputStream, bytes: Long): Boolean {
+        var remaining = bytes
+        while (remaining > 0L) {
+            val skipped = input.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                if (input.read() < 0) return false
+                remaining--
+            }
+        }
+        return true
+    }
+
+    private companion object {
+        const val FLAC_BLOCK_STREAMINFO = 0
+        const val FLAC_BLOCK_VORBIS_COMMENT = 4
+        const val MAX_FLAC_METADATA_BLOCKS = 512
+        const val MAX_VORBIS_COMMENT_BYTES = 4 * 1024 * 1024
+        const val MAX_VORBIS_COMMENTS = 10_000
     }
 
     internal fun readFlacTags(filePath: String): Map<String, String> {
