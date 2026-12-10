@@ -658,7 +658,9 @@ open class LibraryRepository(private val context: Context) {
         val verificationMap = mutableMapOf<String, Boolean>()
         var expectedTrackCount: Int? = null
         try {
-            val jsonlFile = albumDir.findFile("BitPerfect.jsonl") ?: return Pair(verificationMap, null)
+            val jsonlFile = albumDir.findFile("CDPocket.jsonl")
+                ?: albumDir.findFile("BitPerfect.jsonl")
+                ?: return Pair(verificationMap, null)
             context.contentResolver.openInputStream(jsonlFile.uri)?.use { inputStream ->
                 BufferedReader(InputStreamReader(inputStream)).use { reader ->
                     reader.forEachLine { line ->

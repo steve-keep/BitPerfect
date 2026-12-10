@@ -28,7 +28,7 @@ class ForensicRipLoggerTest {
         outputStream = ByteArrayOutputStream()
 
         mockFile = org.mockito.Mockito.mock(DocumentFile::class.java)
-        org.mockito.Mockito.`when`(mockFile.name).thenReturn("bitperfect-rip-log.txt")
+        org.mockito.Mockito.`when`(mockFile.name).thenReturn("cdpocket-rip-log.txt")
         org.mockito.Mockito.`when`(mockFile.uri).thenReturn(Uri.parse("content://mock"))
 
         mockDir = org.mockito.Mockito.mock(DocumentFile::class.java)
@@ -49,7 +49,7 @@ class ForensicRipLoggerTest {
     fun `test complete log generation`() {
         logger.record(
             RipLogEvent.SessionStarted(
-                appVersion = "BitPerfect 1.2.0",
+                appVersion = "CDPocket 1.2.0",
                 deviceModel = "Pixel 8a",
                 androidVersion = "Android 16",
                 timestampIso = "2026-05-29T10:42:11Z",
@@ -174,9 +174,9 @@ class ForensicRipLoggerTest {
 
 
         println("OUTPUT:\n" + output)
-        assertTrue(output.contains("BitPerfect Forensic Rip Log"))
+        assertTrue(output.contains("CDPocket Forensic Rip Log"))
         assertTrue(output.contains("Timestamp: 2026-05-29T10:42:11Z"))
-        assertTrue(output.contains("Application: BitPerfect 1.2.0"))
+        assertTrue(output.contains("Application: CDPocket 1.2.0"))
         assertTrue(output.contains("Mode: Secure"))
         assertTrue(output.contains("Vendor: ASUS"))
         assertTrue(output.contains("Model: SDRW-08D2S-U"))

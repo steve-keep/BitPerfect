@@ -73,7 +73,7 @@ class PlaybackDiagnosticsTest {
 
         assertEquals(Intent.ACTION_SEND, intent.action)
         assertEquals("text/plain", intent.type)
-        assertEquals("BitPerfect Playback Diagnostic Log", intent.getStringExtra(Intent.EXTRA_SUBJECT))
+        assertEquals("CDPocket Playback Diagnostic Log", intent.getStringExtra(Intent.EXTRA_SUBJECT))
         @Suppress("DEPRECATION")
         val uri = intent.getParcelableExtra<android.net.Uri>(Intent.EXTRA_STREAM)
         assertNotNull(uri)

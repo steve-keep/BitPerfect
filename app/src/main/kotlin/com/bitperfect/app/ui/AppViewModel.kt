@@ -1485,7 +1485,7 @@ open class AppViewModel(
 
         val intent = Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "BitPerfect: $subjectTitle – $trackTitle")
+            putExtra(Intent.EXTRA_SUBJECT, "CDPocket: $subjectTitle – $trackTitle")
             putExtra(Intent.EXTRA_TEXT, body)
         }
 

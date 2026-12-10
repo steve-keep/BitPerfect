@@ -19,7 +19,7 @@ class ArtworkResolverImpl(private val context: Context) : ArtworkResolver {
     private val client = HttpClient(OkHttp) {
         // OkHttp handles redirects (including 307) automatically
         defaultRequest {
-            header("User-Agent", "BitPerfect/1.0 (https://github.com/steve-keep/BitPerfect)")
+            header("User-Agent", "CDPocket/1.0 (https://github.com/steve-keep/BitPerfect)")
         }
     }
 

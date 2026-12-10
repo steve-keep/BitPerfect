@@ -267,7 +267,7 @@ class PlaybackService : MediaLibraryService() {
             "Playback",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "BitPerfect playback controls"
+            description = "CDPocket playback controls"
             setShowBadge(false)
         }
         val manager = getSystemService(NotificationManager::class.java)
@@ -374,7 +374,7 @@ class PlaybackService : MediaLibraryService() {
                 .setMediaId("root")
                 .setMediaMetadata(
                     MediaMetadata.Builder()
-                        .setTitle("BitPerfect")
+                        .setTitle("CDPocket")
                         .setIsBrowsable(true)
                         .setIsPlayable(false)
                         .setExtras(rootExtras)

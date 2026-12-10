@@ -54,7 +54,7 @@ class RipService : Service() {
         val powerManager = getSystemService(POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
-            "BitPerfect::RipWakeLock"
+            "CDPocket::RipWakeLock"
         )
         wakeLock.acquire(/* timeout = */ 4 * 60 * 60 * 1000L) // 4 hours max safety timeout
         AppLogger.d("RipService", "Acquired partial wake lock")
@@ -65,7 +65,7 @@ class RipService : Service() {
         val title = if (artistName.isNotBlank() && albumTitle.isNotBlank()) {
             "$artistName — $albumTitle"
         } else {
-            "BitPerfect"
+            "CDPocket"
         }
 
         val startingText = getString(R.string.notif_starting)

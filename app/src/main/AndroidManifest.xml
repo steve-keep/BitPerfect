@@ -45,10 +45,10 @@
         tools:targetApi="s"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
-        android:label="BitPerfect"
+        android:label="CDPocket"
         android:supportsRtl="true"
         android:usesCleartextTraffic="true"
-        android:theme="@style/Theme.BitPerfect.Starting">
+        android:theme="@style/Theme.CDPocket.Starting">
         <meta-data
             android:name="com.google.mlkit.genai.prompt"
             android:value="genai_prompt" />
@@ -61,7 +61,7 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="sensorPortrait"
-            android:theme="@style/Theme.BitPerfect.Starting">
+            android:theme="@style/Theme.CDPocket.Starting">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

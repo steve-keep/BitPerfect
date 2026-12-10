@@ -27,7 +27,7 @@ class DefaultForensicRipLogger : ForensicRipLogger {
 
         val sb = StringBuilder()
 
-        sb.append("BitPerfect Forensic Rip Log\n")
+        sb.append("CDPocket Forensic Rip Log\n")
         sb.append("================================\n\n")
 
         sb.append("Session\n")
@@ -280,15 +280,15 @@ class DefaultForensicRipLogger : ForensicRipLogger {
         }
 
         try {
-            outputDirectory.findFile("bitperfect-rip-log.txt")?.delete()
-            outputDirectory.findFile("bitperfect-rip-log.txt.txt")?.delete()
+            outputDirectory.findFile("cdpocket-rip-log.txt")?.delete()
+            outputDirectory.findFile("cdpocket-rip-log.txt.txt")?.delete()
 
             val displayName = if (outputDirectory.uri?.scheme == "file" &&
                 android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType("text/plain") == "txt"
             ) {
-                "bitperfect-rip-log"
+                "cdpocket-rip-log"
             } else {
-                "bitperfect-rip-log.txt"
+                "cdpocket-rip-log.txt"
             }
             val destFile = outputDirectory.createFile("text/plain", displayName)
             if (destFile != null) {
@@ -299,7 +299,7 @@ class DefaultForensicRipLogger : ForensicRipLogger {
                 }
             }
         } catch (e: Exception) {
-            AppLogger.e("ForensicRipLogger", "Failed to write bitperfect-rip-log.txt", e)
+            AppLogger.e("ForensicRipLogger", "Failed to write cdpocket-rip-log.txt", e)
         }
     }
 }

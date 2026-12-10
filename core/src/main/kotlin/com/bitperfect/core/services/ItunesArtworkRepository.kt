@@ -165,7 +165,7 @@ class ItunesArtworkRepository(private val context: Context) {
             json(json, contentType = ContentType.Text.JavaScript)
         }
         defaultRequest {
-            header("User-Agent", "BitPerfect/1.0 (https://github.com/steve-keep/BitPerfect)")
+            header("User-Agent", "CDPocket/1.0 (https://github.com/steve-keep/BitPerfect)")
         }
     }
 
@@ -178,7 +178,7 @@ class ItunesArtworkRepository(private val context: Context) {
                 json(json, contentType = ContentType.Text.JavaScript)
             }
             defaultRequest {
-                header("User-Agent", "BitPerfect/1.0 (https://github.com/steve-keep/BitPerfect)")
+                header("User-Agent", "CDPocket/1.0 (https://github.com/steve-keep/BitPerfect)")
             }
         }
     }

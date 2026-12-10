@@ -1407,7 +1407,7 @@ internal suspend fun ripTrack(
 
         logger.record(
             RipLogEvent.SessionStarted(
-                appVersion = "BitPerfect ${BuildConfig.VERSION_NAME}",
+                appVersion = "CDPocket ${BuildConfig.VERSION_NAME}",
                 deviceModel = android.os.Build.MODEL,
                 androidVersion = "Android ${android.os.Build.VERSION.RELEASE}",
                 timestampIso = nowIso,
@@ -1947,7 +1947,7 @@ internal suspend fun ripTrack(
     private fun writeAccurateRipJsonl(albumDir: DocumentFile?, state: TrackRipState, totalTracks: Int) {
         val dir = albumDir ?: return
         try {
-            var file = cachedJsonlFile ?: dir.findFile("BitPerfect.jsonl")
+            var file = cachedJsonlFile ?: dir.findFile("CDPocket.jsonl") ?: dir.findFile("BitPerfect.jsonl")
             val existingLines = cachedJsonlEntries ?: mutableListOf<JSONObject>().also { list ->
                 if (file != null) {
                     context.contentResolver.openInputStream(file.uri)?.use { inputStream ->
@@ -1968,7 +1968,7 @@ internal suspend fun ripTrack(
             }
 
             if (file == null) {
-                file = dir.createFile("application/jsonl", "BitPerfect.jsonl")
+                file = dir.createFile("application/jsonl", "CDPocket.jsonl")
             }
             if (file == null) return
             cachedJsonlFile = file
@@ -2014,7 +2014,7 @@ internal suspend fun ripTrack(
             }
             MediaScannerHelper.scanSafUri(context, file.uri)
         } catch (e: Exception) {
-            AppLogger.e("RipManager", "Failed to write BitPerfect.jsonl", e)
+            AppLogger.e("RipManager", "Failed to write CDPocket.jsonl", e)
         }
     }
 
@@ -2141,7 +2141,7 @@ internal suspend fun ripTrack(
         val vcType = if (isLast) 0x84 else 0x04
 
         val vcPayload = ByteArrayOutputStream()
-        val vendorString = "BitPerfect".toByteArray(Charsets.UTF_8)
+        val vendorString = "CDPocket".toByteArray(Charsets.UTF_8)
         vcPayload.writeLittleEndianInt(vendorString.size)
         vcPayload.write(vendorString)
 
@@ -2189,7 +2189,7 @@ internal suspend fun ripTrack(
         if (syncedLyrics != null) comments.add("SYNCEDLYRICS=$syncedLyrics")
         comments.add("BITDEPTH=16")
         comments.add("SAMPLERATE=44100")
-        comments.add("COMMENT=Ripped with BitPerfect")
+        comments.add("COMMENT=Ripped with CDPocket")
 
         audioAnalysis?.let { a ->
             if (a.bpm > 0f) comments.add("BPM=${String.format("%.1f", a.bpm)}")

@@ -32,7 +32,7 @@ class AudioDbRepository() {
                 json(sharedJson, contentType = ContentType.Text.Plain)
             }
             defaultRequest {
-                header("User-Agent", "BitPerfect/1.0 (https://github.com/steve-keep/BitPerfect)")
+                header("User-Agent", "CDPocket/1.0 (https://github.com/steve-keep/BitPerfect)")
             }
             expectSuccess = false
         }
@@ -102,7 +102,7 @@ class AudioDbRepository() {
                     json(sharedJson, contentType = ContentType.Text.Plain)
                 }
                 defaultRequest {
-                    header("User-Agent", "BitPerfect/1.0 (https://github.com/steve-keep/BitPerfect)")
+                    header("User-Agent", "CDPocket/1.0 (https://github.com/steve-keep/BitPerfect)")
                 }
                 expectSuccess = false
             }

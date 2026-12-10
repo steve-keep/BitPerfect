@@ -92,6 +92,7 @@ class MainLibraryBarTest {
 
         composeTestRule.onNodeWithTag("main_library_bar_scrim").assertIsDisplayed()
         composeTestRule.onNodeWithTag("library_about_button").assertIsDisplayed()
+        composeTestRule.onNodeWithContentDescription("Statistics").assertIsDisplayed()
         composeTestRule.onNodeWithTag("library_settings_button")
             .assertIsDisplayed()
             .performClick()

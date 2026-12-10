@@ -14,13 +14,13 @@ class AccurateRipClient(engine: HttpClientEngine? = null) {
     private var client = if (engine != null) {
         HttpClient(engine) {
             defaultRequest {
-                header("User-Agent", "BitPerfect/1.0 (https://github.com/steve-keep/BitPerfect)")
+                header("User-Agent", "CDPocket/1.0 (https://github.com/steve-keep/BitPerfect)")
             }
         }
     } else {
         HttpClient(OkHttp) {
             defaultRequest {
-                header("User-Agent", "BitPerfect/1.0 (https://github.com/steve-keep/BitPerfect)")
+                header("User-Agent", "CDPocket/1.0 (https://github.com/steve-keep/BitPerfect)")
             }
         }
     }

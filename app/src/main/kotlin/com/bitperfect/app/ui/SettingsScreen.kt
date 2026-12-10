@@ -768,7 +768,7 @@ private fun DebugVirtualDriveSection() {
 
 private fun sendDebugInfo(context: android.content.Context, driveInfo: DriveInfo?, toc: com.bitperfect.core.models.DiscToc?, rawToc: ByteArray?, offset: Int?, coverArtUrl: String?, ripStates: Map<Int, com.bitperfect.app.usb.TrackRipState>, discMetadata: com.bitperfect.core.models.DiscMetadata?) {
     val sb = java.lang.StringBuilder()
-    sb.appendLine("# BitPerfect Debug Report")
+    sb.appendLine("# CDPocket Debug Report")
     sb.appendLine()
     sb.appendLine("Generated at: ${java.time.LocalDateTime.now()}")
     sb.appendLine()
@@ -1005,7 +1005,7 @@ private fun sendDebugInfo(context: android.content.Context, driveInfo: DriveInfo
 private fun sendCrashLog(context: android.content.Context, crashLog: String) {
     val sendIntent = Intent().apply {
         action = Intent.ACTION_SEND
-        putExtra(Intent.EXTRA_TEXT, "BitPerfect Crash Log:\n\n$crashLog")
+        putExtra(Intent.EXTRA_TEXT, "CDPocket Crash Log:\n\n$crashLog")
         type = "text/plain"
     }
     val shareIntent = Intent.createChooser(sendIntent, "Share Crash Log")

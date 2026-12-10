@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">BitPerfect</string>
+    <string name="app_name">CDPocket</string>
     <string name="notif_ripping_title">Ripping CD</string>
     <string name="notif_channel_name">CD Ripping</string>
     <string name="notif_cancel">Cancel</string>
@@ -16,7 +16,7 @@
     </plurals>
 
     <string name="unknown_offset_title">Unknown Drive Read Offset</string>
-    <string name="unknown_offset_description">BitPerfect does not know the AccurateRip read offset for this drive yet. Enter a known sample offset or run the 3-disc calibration wizard.</string>
+    <string name="unknown_offset_description">CDPocket does not know the AccurateRip read offset for this drive yet. Enter a known sample offset or run the 3-disc calibration wizard.</string>
     <string name="unknown_offset_manual_label">Option 1: Enter known offset</string>
     <string name="unknown_offset_input_label">Sample offset</string>
     <string name="unknown_offset_input_placeholder">e.g. +667 or -12</string>

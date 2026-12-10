@@ -20,7 +20,7 @@ import java.util.Date
 import java.util.Locale
 
 object PlaybackDiagnostics {
-    const val LOG_FILENAME = "bitperfect-playback-log.txt"
+    const val LOG_FILENAME = "cdpocket-playback-log.txt"
 
     fun buildReport(
         context: Context,
@@ -41,7 +41,7 @@ object PlaybackDiagnostics {
         val currentTrack = queueTracks.getOrNull(currentQueueIndex)
 
         return buildString {
-            appendLine("# BitPerfect Playback Diagnostic Log")
+            appendLine("# CDPocket Playback Diagnostic Log")
             appendLine("Generated: $timestamp")
             appendLine("App Version: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, API ${Build.VERSION.SDK_INT})")
@@ -95,9 +95,9 @@ object PlaybackDiagnostics {
         val uri = FileProvider.getUriForFile(context, authority, logFile)
         return Intent(Intent.ACTION_SEND).apply {
             type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "BitPerfect Playback Diagnostic Log")
+            putExtra(Intent.EXTRA_SUBJECT, "CDPocket Playback Diagnostic Log")
             putExtra(Intent.EXTRA_STREAM, uri)
-            clipData = ClipData.newRawUri("BitPerfect Playback Diagnostic Log", uri)
+            clipData = ClipData.newRawUri("CDPocket Playback Diagnostic Log", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }

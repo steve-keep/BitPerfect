@@ -193,6 +193,6 @@ android {
 
 if (project.hasProperty("versionName")) {
     base {
-        archivesName = "BitPerfect-${project.property("versionName")}"
+        archivesName = "CDPocket-${project.property("versionName")}"
     }
 }

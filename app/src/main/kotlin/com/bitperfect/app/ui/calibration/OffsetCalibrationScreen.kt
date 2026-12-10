@@ -354,7 +354,7 @@ private fun SessionDebugSheet(
     val context = LocalContext.current
     val shareText = remember(report) {
         buildString {
-            appendLine("BitPerfect Calibration Session Report")
+            appendLine("CDPocket Calibration Session Report")
             appendLine("======================================")
             appendLine("Result: ${if (passed) "PASS" else "FAIL (low confidence)"}")
             val sign = if (finalOffset >= 0) "+" else ""

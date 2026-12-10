@@ -239,7 +239,7 @@ open class UpnpManager(
 
         try {
             val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            multicastLock = wifiManager?.createMulticastLock("BitPerfect_SSDP")?.apply {
+            multicastLock = wifiManager?.createMulticastLock("CDPocket_SSDP")?.apply {
                 setReferenceCounted(false)
                 acquire()
             }

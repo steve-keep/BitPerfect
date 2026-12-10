@@ -814,7 +814,7 @@ class AppViewModelTest {
         assertEquals("text/plain", intent.type)
 
         val subject = intent.getStringExtra(android.content.Intent.EXTRA_SUBJECT)
-        assertEquals("BitPerfect: AccurateRip mismatch – Track 2", subject)
+        assertEquals("CDPocket: AccurateRip mismatch – Track 2", subject)
 
         val text = intent.getStringExtra(android.content.Intent.EXTRA_TEXT) ?: ""
         assertTrue(text.contains(accurateRipUrl))
