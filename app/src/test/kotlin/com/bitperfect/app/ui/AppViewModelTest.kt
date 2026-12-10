@@ -953,4 +953,63 @@ class AppViewModelTest {
         collectJob.cancel()
         collectJob.join()
     }
+
+    @Test
+    fun testSelectArtistDownloadsAndUpdatesMissingBioAndThumbnailLive() = runTest(testScheduler) {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val tempImageFile = java.io.File(application.cacheDir, "test_artist_thumb.jpg").apply {
+            writeBytes(byteArrayOf(1, 2, 3, 4))
+        }
+        val mockOutputRepo = fakeOutputRepository(application, mockRepository)
+        val mockLibraryRepo = org.mockito.Mockito.mock(com.bitperfect.app.library.LibraryRepository::class.java)
+        val libraryUpdatedFlow = kotlinx.coroutines.flow.MutableSharedFlow<Unit>()
+        org.mockito.Mockito.`when`(mockLibraryRepo.onLibraryUpdated).thenReturn(libraryUpdatedFlow)
+        val artist = ArtistInfo(
+            id = 42L,
+            name = "John Coltrane",
+            albums = listOf(com.bitperfect.app.library.AlbumInfo(101L, "A Love Supreme", null))
+        )
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLibrary(org.mockito.Mockito.any())).thenReturn(listOf(artist))
+        org.mockito.Mockito.`when`(mockLibraryRepo.getTotalTracks(org.mockito.Mockito.any())).thenReturn(4)
+        org.mockito.Mockito.`when`(mockLibraryRepo.getRecentlyPlayedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLatestRippedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getSimilarArtists(org.mockito.Mockito.anyString(), org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getArtistInAppThumbnailModel(org.mockito.Mockito.anyString(), org.mockito.Mockito.any())).thenReturn(null)
+        org.mockito.Mockito.`when`(mockLibraryRepo.getArtistThumbnailUrl(org.mockito.Mockito.anyString(), org.mockito.Mockito.any())).thenReturn(null)
+        org.mockito.Mockito.`when`(mockLibraryRepo.getArtistBio(org.mockito.Mockito.anyString(), org.mockito.Mockito.any())).thenReturn(null)
+
+        val fetchedEntry = com.bitperfect.app.library.CachedArtistMetadata(
+            artistName = "John Coltrane",
+            biography = "American jazz saxophonist and composer.",
+            remoteImageUrl = "https://example.com/coltrane.jpg",
+            localImagePath = tempImageFile.absolutePath,
+            fetchedAtMs = 1234L
+        )
+        org.mockito.Mockito.`when`(
+            mockLibraryRepo.fetchAndCacheArtistMetadata("John Coltrane", null, false)
+        ).thenReturn(fetchedEntry)
+        org.mockito.Mockito.`when`(
+            mockLibraryRepo.fetchAndCacheArtistMetadata("Miles Davis", null, false)
+        ).thenReturn(
+            com.bitperfect.app.library.CachedArtistMetadata(
+                artistName = "Miles Davis",
+                remoteImageUrl = "https://example.com/miles.jpg",
+                fetchedAtMs = 1234L
+            )
+        )
+
+        val vm = AppViewModel(application, mockRepository, mockOutputRepo, mockLibraryRepo, testDispatcher, lookupMusicBrainz = { null })
+        advanceUntilIdle()
+
+        vm.selectArtist("John Coltrane")
+        advanceUntilIdle()
+
+        assertEquals(artist, vm.selectedArtist.value)
+        assertEquals("American jazz saxophonist and composer.", vm.selectedArtistBio.value)
+        assertEquals(android.net.Uri.fromFile(tempImageFile).toString(), vm.selectedArtistThumbnail.value)
+
+        val similarThumb = vm.resolveSimilarArtistThumbnailUrl("Miles Davis")
+        assertEquals("https://example.com/miles.jpg", similarThumb)
+        tempImageFile.delete()
+    }
 }

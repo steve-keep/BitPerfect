@@ -897,13 +897,13 @@ open class OutputRepository(
 
     private suspend fun fetchConnectedA2dpDevices(): List<OutputDevice.Bluetooth> =
         suspendCancellableCoroutine { cont ->
-            val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
-            val adapter = manager?.adapter
-            if (adapter == null || !adapter.isEnabled) {
-                cont.resume(emptyList())
-                return@suspendCancellableCoroutine
-            }
             try {
+                val manager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+                val adapter = manager?.adapter
+                if (adapter == null || !adapter.isEnabled) {
+                    if (cont.isActive) cont.resume(emptyList())
+                    return@suspendCancellableCoroutine
+                }
                 val profileProxyResult = adapter.getProfileProxy(context, object : BluetoothProfile.ServiceListener {
                     override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
                         try {
@@ -933,7 +933,7 @@ open class OutputRepository(
                 if (!profileProxyResult) {
                     if (cont.isActive) cont.resume(emptyList())
                 }
-            } catch (_: SecurityException) {
+            } catch (_: Exception) {
                 if (cont.isActive) cont.resume(emptyList())
             }
         }

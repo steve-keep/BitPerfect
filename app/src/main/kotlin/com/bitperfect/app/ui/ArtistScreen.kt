@@ -28,6 +28,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -35,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import com.bitperfect.app.R
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -80,9 +82,13 @@ fun ArtistScreen(
                             .fillMaxWidth()
                             .height(360.dp)
                     ) {
+                        val context = LocalContext.current
                         if (!thumbnailUrl.isNullOrEmpty()) {
                             AsyncImage(
-                                model = thumbnailUrl,
+                                model = ImageRequest.Builder(context)
+                                    .data(thumbnailUrl)
+                                    .crossfade(true)
+                                    .build(),
                                 contentDescription = "Artist Thumbnail",
                                 modifier = Modifier.fillMaxSize(),
                                 contentScale = ContentScale.Crop
@@ -161,8 +167,8 @@ fun ArtistScreen(
 
                 if (!bio.isNullOrEmpty()) {
                     item {
-                        var isExpanded by remember { mutableStateOf(false) }
-                        var hasOverflow by remember { mutableStateOf(false) }
+                        var isExpanded by remember(artist?.id, bio) { mutableStateOf(false) }
+                        var hasOverflow by remember(artist?.id, bio) { mutableStateOf(false) }
 
                         Card(
                             modifier = Modifier
@@ -236,9 +242,9 @@ fun ArtistScreen(
 
                                 items(similarArtists) { similar ->
 
-                                    val thumbUrl by produceState<String?>(initialValue = null, similar.name) {
+                                    val thumbUrl by produceState<String?>(initialValue = viewModel.getSimilarArtistThumbnailUrl(similar.name), similar.name) {
 
-                                        value = viewModel.getSimilarArtistThumbnailUrl(similar.name)
+                                        value = viewModel.resolveSimilarArtistThumbnailUrl(similar.name)
 
                                     }
 

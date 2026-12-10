@@ -8,6 +8,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeLeft
@@ -293,5 +294,50 @@ class LibrarySectionTest {
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithText("Custom Drive Header").assertIsDisplayed()
         composeTestRule.onNodeWithText("Search artists or albums").assertIsDisplayed()
+    }
+
+    @Test
+    fun verifyClickingArtistHeaderInvokesOnArtistClick() = runTest {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val settingsManager = com.bitperfect.core.utils.SettingsManager(application)
+        settingsManager.outputFolderUri = null
+
+        val fakeFactory = object : com.bitperfect.app.player.PlayerRepository.MediaControllerFactory {
+            override fun build(context: android.content.Context, token: androidx.media3.session.SessionToken) =
+                com.google.common.util.concurrent.Futures.immediateFuture(
+                    org.mockito.Mockito.mock(androidx.media3.session.MediaController::class.java)
+                )
+        }
+        val playerRepo = com.bitperfect.app.player.PlayerRepository(application, fakeFactory)
+        val viewModel = AppViewModel(
+            application = application,
+            playerRepository = playerRepo,
+            outputRepository = fakeOutputRepository(application, playerRepo),
+            ioDispatcher = kotlinx.coroutines.Dispatchers.Unconfined,
+            enablePreviewSampleLibrary = false
+        )
+
+        val artistsField = AppViewModel::class.java.getDeclaredField("_artists")
+        artistsField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (artistsField.get(viewModel) as MutableStateFlow<List<ArtistInfo>>).value = listOf(
+            ArtistInfo(id = 77L, name = "Miles Davis", albums = listOf(AlbumInfo(id = 10L, title = "Kind of Blue", artUri = null)))
+        )
+        val configuredField = AppViewModel::class.java.getDeclaredField("_isOutputFolderConfigured")
+        configuredField.isAccessible = true
+        @Suppress("UNCHECKED_CAST")
+        (configuredField.get(viewModel) as MutableStateFlow<Boolean>).value = true
+
+        var clickedArtist: String? = null
+        composeTestRule.setContent {
+            LibrarySection(
+                viewModel = viewModel,
+                onArtistClick = { clickedArtist = it }
+            )
+        }
+
+        composeTestRule.waitForIdle()
+        composeTestRule.onNode(hasTestTag("artist_header_77")).performClick()
+        org.junit.Assert.assertEquals("Miles Davis", clickedArtist)
     }
 }

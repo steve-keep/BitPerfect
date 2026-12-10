@@ -332,4 +332,83 @@ class SettingsScreenTest {
 
         org.mockito.Mockito.verify(mockViewModel).sharePlaybackLogs()
     }
+
+    @Test
+    fun verifyExportLibraryMetadataButtonRendersAndInvokesViewModel() {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val mockViewModel = org.mockito.Mockito.mock(AppViewModel::class.java)
+        org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(
+            kotlinx.coroutines.flow.MutableStateFlow(com.bitperfect.app.usb.DriveStatus.NoDrive)
+        )
+        org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.discMetadata).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.libraryExportState).thenReturn(
+            kotlinx.coroutines.flow.MutableStateFlow(com.bitperfect.app.library.LibraryMetadataExportState.Idle)
+        )
+
+        composeTestRule.setContent {
+            SettingsScreen(
+                settingsManager = SettingsManager(application),
+                driveOffsetRepository = DriveOffsetRepository(application),
+                viewModel = mockViewModel,
+                onCalibrateOffsetClick = {}
+            )
+        }
+
+        composeTestRule.onNodeWithTag("settings_list")
+            .performScrollToNode(hasTestTag("export_library_metadata_button"))
+        val button = composeTestRule.onNode(hasTestTag("export_library_metadata_button"))
+        button.assertIsDisplayed()
+        composeTestRule.onNodeWithText("Extract library metadata").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Download full JSON metadata for LLMs to Downloads").assertIsDisplayed()
+
+        button.performClick()
+        org.mockito.Mockito.verify(mockViewModel).exportLibraryMetadata()
+    }
+
+    @Test
+    fun verifyExportLibraryMetadataButtonReflectsExportingAndSuccessStates() {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val exportFlow = kotlinx.coroutines.flow.MutableStateFlow<com.bitperfect.app.library.LibraryMetadataExportState>(
+            com.bitperfect.app.library.LibraryMetadataExportState.Exporting
+        )
+        val mockViewModel = org.mockito.Mockito.mock(AppViewModel::class.java)
+        org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(
+            kotlinx.coroutines.flow.MutableStateFlow(com.bitperfect.app.usb.DriveStatus.NoDrive)
+        )
+        org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.discMetadata).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.libraryExportState).thenReturn(exportFlow)
+
+        composeTestRule.setContent {
+            SettingsScreen(
+                settingsManager = SettingsManager(application),
+                driveOffsetRepository = DriveOffsetRepository(application),
+                viewModel = mockViewModel,
+                onCalibrateOffsetClick = {}
+            )
+        }
+
+        composeTestRule.onNodeWithTag("settings_list")
+            .performScrollToNode(hasTestTag("export_library_metadata_button"))
+        composeTestRule.onNodeWithTag("export_library_metadata_progress").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Extracting library metadata…").assertIsDisplayed()
+
+        // Clicking while exporting must not trigger another export
+        composeTestRule.onNodeWithTag("export_library_metadata_button").performClick()
+        org.mockito.Mockito.verify(mockViewModel, org.mockito.Mockito.never()).exportLibraryMetadata()
+
+        exportFlow.value = com.bitperfect.app.library.LibraryMetadataExportState.Success(
+            fileName = "cdpocket-library-metadata-20251210-104000.json",
+            savedUri = "content://media/external/downloads/1",
+            artistCount = 3,
+            albumCount = 5,
+            trackCount = 42
+        )
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("export_library_metadata_progress").assertDoesNotExist()
+        composeTestRule.onNodeWithText("Downloaded cdpocket-library-metadata-20251210-104000.json (42 tracks) to Downloads")
+            .assertIsDisplayed()
+    }
 }

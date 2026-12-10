@@ -32,3 +32,24 @@ data class ListeningStats(
     val topSongsThisMonth: List<TopSong>,
     val topSongsThisYear: List<TopSong>
 )
+
+data class FlacFileMetadata(
+    val tags: Map<String, String> = emptyMap(),
+    val format: String? = null,
+    val bitsPerSample: Int? = null,
+    val sampleRateHz: Int? = null,
+    val bitrateKbps: String? = null
+)
+
+sealed interface LibraryMetadataExportState {
+    data object Idle : LibraryMetadataExportState
+    data object Exporting : LibraryMetadataExportState
+    data class Success(
+        val fileName: String,
+        val savedUri: String?,
+        val artistCount: Int,
+        val albumCount: Int,
+        val trackCount: Int
+    ) : LibraryMetadataExportState
+    data class Error(val message: String) : LibraryMetadataExportState
+}

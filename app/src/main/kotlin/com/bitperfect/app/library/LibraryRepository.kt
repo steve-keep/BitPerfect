@@ -26,7 +26,10 @@ import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.channels.BufferOverflow
 import com.bitperfect.app.usb.MediaScannerHelper
 
-open class LibraryRepository(private val context: Context) {
+open class LibraryRepository(
+    private val context: Context,
+    private val artistMetadataCache: ArtistMetadataCache = ArtistMetadataCache(context)
+) {
 
     internal fun escapeSqlLike(value: String): String {
         return value.replace("\\", "\\\\")
@@ -164,9 +167,9 @@ open class LibraryRepository(private val context: Context) {
         return resolvedAlbumsMap.values.toList().takeLast(limit).reversed()
     }
 
-    internal fun readFlacTags(filePath: String): Map<String, String> {
+    open fun readFlacFileMetadata(filePath: String): FlacFileMetadata {
         val file = File(filePath)
-        if (!file.exists()) return emptyMap()
+        if (!file.exists()) return FlacFileMetadata()
 
         return try {
             val f = AudioFileIO.read(file)
@@ -178,19 +181,39 @@ open class LibraryRepository(private val context: Context) {
                 val it = vorbis.fields
                 while (it.hasNext()) {
                     val field = it.next()
-                    tagMap[field.id.uppercase()] = field.toString()
+                    val key = field.id.uppercase()
+                    val value = field.toString()
+                    if (value.isNotBlank()) {
+                        tagMap[key] = value
+                    }
                 }
             } else if (tag is VorbisCommentTag) {
                 val it = tag.fields
                 while (it.hasNext()) {
                     val field = it.next()
-                    tagMap[field.id.uppercase()] = field.toString()
+                    val key = field.id.uppercase()
+                    val value = field.toString()
+                    if (value.isNotBlank()) {
+                        tagMap[key] = value
+                    }
                 }
             }
-            tagMap
+
+            val header = f.audioHeader
+            FlacFileMetadata(
+                tags = tagMap,
+                format = header?.format?.takeIf { it.isNotBlank() },
+                bitsPerSample = header?.bitsPerSample?.takeIf { it > 0 },
+                sampleRateHz = header?.sampleRateAsNumber?.takeIf { it > 0 },
+                bitrateKbps = header?.bitRate?.takeIf { it.isNotBlank() }
+            )
         } catch (e: Exception) {
-            emptyMap()
+            FlacFileMetadata()
         }
+    }
+
+    internal fun readFlacTags(filePath: String): Map<String, String> {
+        return readFlacFileMetadata(filePath).tags
     }
 
     open fun getTrackFlacTags(trackId: Long): Map<String, String> {
@@ -501,67 +524,53 @@ open class LibraryRepository(private val context: Context) {
     }
 
     open fun getArtistThumbnailUrl(artistName: String, outputFolderUriString: String?): String? {
-        if (outputFolderUriString.isNullOrBlank()) {
-            return null
-        }
-
-        val parentDir = try {
-            val rootUri = Uri.parse(outputFolderUriString)
-            androidx.documentfile.provider.DocumentFile.fromTreeUri(context, rootUri)
-        } catch (e: Exception) { null } ?: return null
-
-        val safeArtist = artistName.replace("/", "_")
-        val artistDir = parentDir.findFile(safeArtist) ?: return null
-        val artistJsonFile = artistDir.findFile("artist.json") ?: return null
-
-        try {
-            context.contentResolver.openInputStream(artistJsonFile.uri)?.use { inputStream ->
-                val jsonString = java.io.BufferedReader(java.io.InputStreamReader(inputStream, Charsets.UTF_8)).use { it.readText() }
-                val jsonObject = org.json.JSONObject(jsonString)
-                val artistsArray = jsonObject.optJSONArray("artists")
-                if (artistsArray != null && artistsArray.length() > 0) {
-                    val firstArtist = artistsArray.getJSONObject(0)
-                    val thumb = firstArtist.optString("strArtistThumb", "").trim()
-                    return thumb.takeIf { it.isNotEmpty() && !it.equals("null", ignoreCase = true) }
-                }
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-
-        return null
+        return artistMetadataCache.getRemoteThumbnailUrl(artistName, outputFolderUriString)
     }
 
+    open fun getArtistInAppThumbnailModel(artistName: String, outputFolderUriString: String?): String? {
+        return artistMetadataCache.getInAppThumbnailModel(artistName, outputFolderUriString)
+    }
 
     open fun getArtistBio(artistName: String, outputFolderUriString: String?): String? {
-        if (outputFolderUriString.isNullOrBlank()) {
-            return null
-        }
+        return artistMetadataCache.getBio(artistName, outputFolderUriString)
+    }
 
-        val parentDir = try {
-            val rootUri = Uri.parse(outputFolderUriString)
-            androidx.documentfile.provider.DocumentFile.fromTreeUri(context, rootUri)
-        } catch (e: Exception) { null } ?: return null
+    open fun getCachedArtistMetadata(artistName: String, outputFolderUriString: String?): CachedArtistMetadata? {
+        return artistMetadataCache.getCachedMetadata(artistName, outputFolderUriString)
+    }
 
-        val safeArtist = artistName.replace("/", "_")
-        val artistDir = parentDir.findFile(safeArtist) ?: return null
-        val artistJsonFile = artistDir.findFile("artist.json") ?: return null
+    open suspend fun fetchAndCacheArtistMetadata(
+        artistName: String,
+        outputFolderUriString: String?,
+        forceRefresh: Boolean = false
+    ): CachedArtistMetadata? {
+        return artistMetadataCache.ensureCached(artistName, outputFolderUriString, forceRefresh)
+    }
 
-        try {
-            context.contentResolver.openInputStream(artistJsonFile.uri)?.use { inputStream ->
-                val jsonString = java.io.BufferedReader(java.io.InputStreamReader(inputStream, Charsets.UTF_8)).use { it.readText() }
-                val jsonObject = org.json.JSONObject(jsonString)
-                val artistsArray = jsonObject.optJSONArray("artists")
-                if (artistsArray != null && artistsArray.length() > 0) {
-                    val firstArtist = artistsArray.getJSONObject(0)
-                    return firstArtist.optString("strBiography", null)
+    open suspend fun prefetchArtistsMetadata(
+        artistNames: List<String>,
+        outputFolderUriString: String?,
+        forceRefresh: Boolean = false
+    ): Boolean {
+        val uniqueNames = artistNames.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (uniqueNames.isEmpty()) return false
+
+        var anyUpdated = false
+        for (name in uniqueNames) {
+            val before = artistMetadataCache.getCachedMetadata(name, outputFolderUriString)
+            val needsFetch = forceRefresh ||
+                before == null ||
+                before.biography.isNullOrBlank() ||
+                before.remoteImageUrl.isNullOrBlank() ||
+                !before.hasValidLocalImage()
+            if (needsFetch) {
+                val after = artistMetadataCache.ensureCached(name, outputFolderUriString, forceRefresh)
+                if (after != null && after != before) {
+                    anyUpdated = true
                 }
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
-
-        return null
+        return anyUpdated
     }
 
     open fun getTracksForAlbum(albumId: Long, outputFolderUriString: String?): Pair<List<TrackInfo>, Int?> {

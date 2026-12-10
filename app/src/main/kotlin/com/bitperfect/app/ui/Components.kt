@@ -1227,12 +1227,21 @@ fun LibrarySection(
                         val itemWidth = if (artist.albums.size < 3) wideAlbumWidth else defaultAlbumWidth
 
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                text = artist.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clickable { onArtistClick(artist.name) }
+                                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                                    .testTag("artist_header_${artist.id}"),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                Text(
+                                    text = artist.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                            }
                             LazyRow(
                                 state = rowState,
                                 userScrollEnabled = false,

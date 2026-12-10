@@ -188,4 +188,42 @@ class LibraryRepositoryTest {
         assertEquals("Miles Davis", matches[0].artist)
         assertEquals("Kind of Blue", matches[0].albumTitle)
     }
+
+    @Test
+    fun artistMetadataGettersAndPrefetchDelegateToArtistMetadataCache() = kotlinx.coroutines.test.runTest {
+        val fakeAudioDb = object : com.bitperfect.core.services.AudioDbRepository() {
+            var fetchCount = 0
+            override suspend fun fetchArtistMetadata(artistName: String) =
+                com.bitperfect.core.services.ArtistMetadataResult(
+                    artistName = artistName,
+                    biography = "Bio for $artistName",
+                    imageUrl = "https://example.com/${artistName.replace(" ", "_")}.jpg"
+                ).also { fetchCount++ }
+
+            override suspend fun downloadImageBytes(imageUrl: String): Pair<ByteArray, String>? {
+                return byteArrayOf(10, 20, 30) to "jpg"
+            }
+        }
+        val cacheDir = File(tempDir, "repo_artist_cache").apply { mkdirs() }
+        val cache = ArtistMetadataCache(
+            context = context,
+            audioDbRepository = fakeAudioDb,
+            cacheRootDir = cacheDir,
+            treeDirectoryResolver = { null }
+        )
+        val repoWithCache = LibraryRepository(context, cache)
+
+        assertNull(repoWithCache.getArtistBio("Nina Simone", null))
+        val updated = repoWithCache.prefetchArtistsMetadata(
+            artistNames = listOf("Nina Simone", "Nina Simone", "  "),
+            outputFolderUriString = null
+        )
+
+        assertEquals(true, updated)
+        assertEquals("Bio for Nina Simone", repoWithCache.getArtistBio("Nina Simone", null))
+        val inAppModel = repoWithCache.getArtistInAppThumbnailModel("Nina Simone", null)
+        assertNotNull(inAppModel)
+        assertEquals(true, inAppModel!!.startsWith("file://"))
+        assertEquals("https://example.com/Nina_Simone.jpg", repoWithCache.getArtistThumbnailUrl("Nina Simone", null))
+    }
 }

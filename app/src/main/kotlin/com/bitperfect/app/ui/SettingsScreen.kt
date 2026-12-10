@@ -13,6 +13,7 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Report
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Info
@@ -20,6 +21,7 @@ import androidx.compose.material3.*
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import com.bitperfect.app.R
+import com.bitperfect.app.library.LibraryMetadataExportState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -51,6 +53,10 @@ fun SettingsScreen(
     val driveStatus by viewModel.driveStatus.collectAsState()
     val driveInfo = driveStatus.info
     val coverArtUrl by viewModel.coverArtUrl.collectAsState()
+    @Suppress("USELESS_ELVIS")
+    val exportStateFlow = viewModel.libraryExportState
+        ?: remember { kotlinx.coroutines.flow.MutableStateFlow<LibraryMetadataExportState>(LibraryMetadataExportState.Idle) }
+    val libraryExportState by exportStateFlow.collectAsState()
 
     var outputFolderUri by remember { mutableStateOf(settingsManager.outputFolderUri) }
 
@@ -247,6 +253,71 @@ fun SettingsScreen(
 
             }
 
+        }
+
+        item {
+            val isExporting = libraryExportState is LibraryMetadataExportState.Exporting
+            val subtitleText = when (val state = libraryExportState) {
+                is LibraryMetadataExportState.Idle -> stringResource(R.string.settings_export_library_metadata_subtitle)
+                is LibraryMetadataExportState.Exporting -> stringResource(R.string.settings_export_library_metadata_exporting)
+                is LibraryMetadataExportState.Success -> stringResource(
+                    R.string.settings_export_library_metadata_success,
+                    state.fileName,
+                    state.trackCount
+                )
+                is LibraryMetadataExportState.Error -> state.message
+            }
+            val subtitleColor = when (libraryExportState) {
+                is LibraryMetadataExportState.Error -> MaterialTheme.colorScheme.error
+                is LibraryMetadataExportState.Success -> MaterialTheme.colorScheme.primary
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("export_library_metadata_button")
+                    .clickable(enabled = !isExporting) {
+                        viewModel.exportLibraryMetadata()
+                    }
+                    .padding(horizontal = 24.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Download,
+                    contentDescription = stringResource(R.string.settings_export_library_metadata_title),
+                    tint = if (isExporting) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(modifier = Modifier.width(16.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.settings_export_library_metadata_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = subtitleText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = subtitleColor
+                    )
+                }
+                if (isExporting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .testTag("export_library_metadata_progress"),
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
 
         item {
