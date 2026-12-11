@@ -234,8 +234,9 @@ class SettingsScreenTest {
             )
         }
 
-        val driveCard = composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("settings_drive_status_card"))
-        driveCard.performScrollTo()
+        composeTestRule.onNodeWithTag("settings_list")
+            .performScrollToNode(hasTestTag("settings_drive_status_card"))
+        val driveCard = composeTestRule.onNode(hasTestTag("settings_drive_status_card"))
         driveCard.performClick()
         composeTestRule.waitForIdle()
 
@@ -293,8 +294,9 @@ class SettingsScreenTest {
             )
         }
 
-        val clearButton = composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("clear_drive_cache_button"))
-        clearButton.performScrollTo()
+        composeTestRule.onNodeWithTag("settings_list")
+            .performScrollToNode(hasTestTag("clear_drive_cache_button"))
+        val clearButton = composeTestRule.onNode(hasTestTag("clear_drive_cache_button"))
         clearButton.assertIsDisplayed()
         composeTestRule.onNodeWithText("1 cached drive profile — tap to clear and re-probe").assertIsDisplayed()
 
@@ -449,5 +451,37 @@ class SettingsScreenTest {
 
         composeTestRule.onNodeWithTag("export_library_metadata_button").performClick()
         org.mockito.Mockito.verify(mockViewModel).exportLibraryMetadata()
+    }
+
+    @Test
+    fun verifyClearArtistInfoCacheButtonRendersAndInvokesViewModel() {
+        val application = org.robolectric.RuntimeEnvironment.getApplication()
+        val mockViewModel = org.mockito.Mockito.mock(AppViewModel::class.java)
+        org.mockito.Mockito.`when`(mockViewModel.driveStatus).thenReturn(
+            kotlinx.coroutines.flow.MutableStateFlow(com.bitperfect.app.usb.DriveStatus.NoDrive)
+        )
+        org.mockito.Mockito.`when`(mockViewModel.coverArtUrl).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.discMetadata).thenReturn(kotlinx.coroutines.flow.MutableStateFlow(null))
+        org.mockito.Mockito.`when`(mockViewModel.libraryExportState).thenReturn(
+            kotlinx.coroutines.flow.MutableStateFlow(com.bitperfect.app.library.LibraryMetadataExportState.Idle)
+        )
+
+        composeTestRule.setContent {
+            SettingsScreen(
+                settingsManager = SettingsManager(application),
+                driveOffsetRepository = DriveOffsetRepository(application),
+                viewModel = mockViewModel,
+                onCalibrateOffsetClick = {}
+            )
+        }
+
+        composeTestRule.onNodeWithTag("settings_list")
+            .performScrollToNode(hasTestTag("clear_artist_cache_button"))
+        val button = composeTestRule.onNode(hasTestTag("clear_artist_cache_button"))
+        button.assertIsDisplayed()
+        composeTestRule.onNodeWithText("Clear artist info cache").assertIsDisplayed()
+
+        button.performClick()
+        org.mockito.Mockito.verify(mockViewModel).clearAllArtistMetadataCache()
     }
 }

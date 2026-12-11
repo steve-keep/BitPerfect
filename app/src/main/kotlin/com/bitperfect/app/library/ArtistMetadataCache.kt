@@ -10,13 +10,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
-import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.security.MessageDigest
-import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 data class CachedArtistMetadata(
@@ -31,7 +29,8 @@ data class CachedArtistMetadata(
     val formedYear: String? = null,
     val label: String? = null,
     val musicBrainzArtistId: String? = null,
-    val fetchedAtMs: Long = 0L
+    val fetchedAtMs: Long = 0L,
+    val cacheVersion: Int = ArtistMetadataCache.CURRENT_CACHE_VERSION
 ) {
     fun hasValidLocalImage(): Boolean {
         val path = localImagePath ?: return false
@@ -66,6 +65,7 @@ open class ArtistMetadataCache(
 ) {
     private val memoryCache = ConcurrentHashMap<String, CachedArtistMetadata>()
     private val artistMutexes = ConcurrentHashMap<String, Mutex>()
+    private val reverifyAttemptedMs = ConcurrentHashMap<String, Long>()
     private val networkSemaphore = Semaphore(3)
 
     open fun getCachedMetadata(
@@ -119,17 +119,36 @@ open class ArtistMetadataCache(
         artistName: String,
         outputFolderUriString: String?,
         forceRefresh: Boolean = false
+    ): CachedArtistMetadata? = ensureCached(
+        artistName = artistName,
+        outputFolderUriString = outputFolderUriString,
+        forceRefresh = forceRefresh,
+        albumTitles = emptyList()
+    )
+
+    open suspend fun ensureCached(
+        artistName: String,
+        outputFolderUriString: String?,
+        forceRefresh: Boolean,
+        albumTitles: List<String>
     ): CachedArtistMetadata? {
         val key = normalizeKey(artistName) ?: return null
         val mutex = artistMutexes.getOrPut(key) { Mutex() }
+        val cleanedAlbums = albumTitles.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
 
         return mutex.withLock {
             val existing = getCachedMetadata(artistName, outputFolderUriString)
             val now = clockMs()
+            val lastReverifyAttempt = reverifyAttemptedMs[key] ?: 0L
+            val needsLegacyAlbumReverify = existing != null &&
+                existing.cacheVersion < CURRENT_CACHE_VERSION &&
+                cleanedAlbums.isNotEmpty() &&
+                (lastReverifyAttempt == 0L || (now - lastReverifyAttempt) >= MISSING_FIELD_RETRY_COOLDOWN_MS)
 
             val needsRemoteFetch = when {
                 forceRefresh -> true
                 existing == null -> true
+                needsLegacyAlbumReverify -> true
                 existing.biography.isNullOrBlank() || existing.remoteImageUrl.isNullOrBlank() ->
                     (now - existing.fetchedAtMs) >= MISSING_FIELD_RETRY_COOLDOWN_MS || existing.fetchedAtMs == 0L
                 else -> (now - existing.fetchedAtMs) >= FULL_REFRESH_TTL_MS
@@ -137,18 +156,53 @@ open class ArtistMetadataCache(
 
             var current = existing
             var fetchedRemote: ArtistMetadataResult? = null
+            val targetCacheVersion = if (cleanedAlbums.isNotEmpty()) CURRENT_CACHE_VERSION else LEGACY_CACHE_VERSION
+            val replaceStaleData = forceRefresh || needsLegacyAlbumReverify
 
             if (needsRemoteFetch) {
+                if (needsLegacyAlbumReverify) {
+                    reverifyAttemptedMs[key] = now
+                }
                 fetchedRemote = networkSemaphore.withPermit {
-                    audioDbRepository.fetchArtistMetadata(artistName)
+                    if (cleanedAlbums.isNotEmpty()) {
+                        audioDbRepository.fetchArtistMetadata(artistName, cleanedAlbums)
+                    } else {
+                        audioDbRepository.fetchArtistMetadata(artistName)
+                    }
                 }
 
-                current = mergeMetadata(
-                    artistName = artistName.trim(),
-                    existing = existing,
-                    fetched = fetchedRemote,
-                    fetchedAtMs = now
-                )
+                current = if (replaceStaleData && fetchedRemote != null) {
+                    val existingImageUrl = existing?.remoteImageUrl
+                    val newImageUrl = fetchedRemote.imageUrl?.takeIf { it.isNotBlank() }
+                    val imageChanged = forceRefresh ||
+                        !existingImageUrl.equals(newImageUrl, ignoreCase = false)
+                    if (imageChanged) {
+                        deleteLocalImages(key)
+                    }
+                    CachedArtistMetadata(
+                        artistName = fetchedRemote.artistName.takeIf { it.isNotBlank() } ?: artistName.trim(),
+                        biography = fetchedRemote.biography?.takeIf { it.isNotBlank() },
+                        remoteImageUrl = newImageUrl,
+                        localImagePath = if (imageChanged) null else existing?.localImagePath?.takeIf { File(it).exists() },
+                        genre = fetchedRemote.genre?.takeIf { it.isNotBlank() },
+                        style = fetchedRemote.style?.takeIf { it.isNotBlank() },
+                        mood = fetchedRemote.mood?.takeIf { it.isNotBlank() },
+                        country = fetchedRemote.country?.takeIf { it.isNotBlank() },
+                        formedYear = fetchedRemote.formedYear?.takeIf { it.isNotBlank() },
+                        label = fetchedRemote.label?.takeIf { it.isNotBlank() },
+                        musicBrainzArtistId = fetchedRemote.musicBrainzArtistId?.takeIf { it.isNotBlank() },
+                        fetchedAtMs = now,
+                        cacheVersion = targetCacheVersion
+                    )
+                } else {
+                    mergeMetadata(
+                        artistName = artistName.trim(),
+                        existing = existing,
+                        fetched = fetchedRemote,
+                        fetchedAtMs = now,
+                        cacheVersion = if (fetchedRemote != null) targetCacheVersion else (existing?.cacheVersion ?: LEGACY_CACHE_VERSION)
+                    )
+                }
             }
 
             val imageUrl = current?.remoteImageUrl
@@ -169,7 +223,14 @@ open class ArtistMetadataCache(
                 writeToDiskCache(key, current)
 
                 if (fetchedRemote != null && !outputFolderUriString.isNullOrBlank()) {
-                    syncToSafIfArtistDirExists(artistName, outputFolderUriString, current, fetchedRemote)
+                    syncToSafIfArtistDirExists(
+                        artistName = artistName,
+                        outputFolderUriString = outputFolderUriString,
+                        cached = current,
+                        fetchedRemote = fetchedRemote,
+                        overwriteExisting = replaceStaleData,
+                        cacheVersion = current.cacheVersion
+                    )
                 }
             }
 
@@ -181,11 +242,88 @@ open class ArtistMetadataCache(
         }
     }
 
+    open suspend fun clearArtistCache(
+        artistName: String,
+        outputFolderUriString: String?
+    ): Boolean {
+        val key = normalizeKey(artistName) ?: return false
+        val mutex = artistMutexes.getOrPut(key) { Mutex() }
+
+        return mutex.withLock {
+            var removedAnything = memoryCache.remove(key) != null
+            reverifyAttemptedMs.remove(key)
+
+            val dir = artistDirForKey(key)
+            if (dir.exists()) {
+                if (dir.deleteRecursively()) {
+                    removedAnything = true
+                }
+            }
+
+            if (!outputFolderUriString.isNullOrBlank()) {
+                runCatching {
+                    val parentDir = treeDirectoryResolver(outputFolderUriString) ?: return@runCatching
+                    val artistDir = findArtistDirInSaf(parentDir, artistName) ?: return@runCatching
+                    val artistJsonFile = artistDir.findFile("artist.json") ?: return@runCatching
+                    if (artistJsonFile.delete()) {
+                        removedAnything = true
+                    }
+                }.onFailure { e ->
+                    AppLogger.w(TAG, "Failed deleting SAF artist.json for $artistName: ${e.message}")
+                }
+            }
+
+            removedAnything
+        }
+    }
+
+    open suspend fun clearAllArtistCaches(outputFolderUriString: String?): Int {
+        var clearedCount = memoryCache.size
+        memoryCache.clear()
+        reverifyAttemptedMs.clear()
+
+        if (cacheRootDir.exists()) {
+            val children = cacheRootDir.listFiles().orEmpty()
+            var deletedDiskDirs = 0
+            for (child in children) {
+                if (child.deleteRecursively()) {
+                    deletedDiskDirs++
+                }
+            }
+            if (deletedDiskDirs > clearedCount) {
+                clearedCount = deletedDiskDirs
+            }
+        }
+
+        if (!outputFolderUriString.isNullOrBlank()) {
+            runCatching {
+                val parentDir = treeDirectoryResolver(outputFolderUriString) ?: return@runCatching
+                var deletedSafFiles = 0
+                for (child in parentDir.listFiles()) {
+                    if (child.isDirectory) {
+                        val artistJsonFile = child.findFile("artist.json")
+                        if (artistJsonFile != null && artistJsonFile.delete()) {
+                            deletedSafFiles++
+                        }
+                    }
+                }
+                if (deletedSafFiles > 0) {
+                    clearedCount = maxOf(clearedCount, deletedSafFiles)
+                }
+            }.onFailure { e ->
+                AppLogger.w(TAG, "Failed clearing SAF artist.json files: ${e.message}")
+            }
+        }
+
+        return clearedCount
+    }
+
     private fun mergeMetadata(
         artistName: String,
         existing: CachedArtistMetadata?,
         fetched: ArtistMetadataResult?,
-        fetchedAtMs: Long
+        fetchedAtMs: Long,
+        cacheVersion: Int
     ): CachedArtistMetadata {
         return CachedArtistMetadata(
             artistName = fetched?.artistName?.takeIf { it.isNotBlank() } ?: existing?.artistName ?: artistName,
@@ -199,7 +337,8 @@ open class ArtistMetadataCache(
             formedYear = fetched?.formedYear?.takeIf { it.isNotBlank() } ?: existing?.formedYear,
             label = fetched?.label?.takeIf { it.isNotBlank() } ?: existing?.label,
             musicBrainzArtistId = fetched?.musicBrainzArtistId?.takeIf { it.isNotBlank() } ?: existing?.musicBrainzArtistId,
-            fetchedAtMs = fetchedAtMs
+            fetchedAtMs = fetchedAtMs,
+            cacheVersion = cacheVersion
         )
     }
 
@@ -220,7 +359,8 @@ open class ArtistMetadataCache(
                 formedYear = AudioDbRepository.cleanJsonString(json, "formedYear"),
                 label = AudioDbRepository.cleanJsonString(json, "label"),
                 musicBrainzArtistId = AudioDbRepository.cleanJsonString(json, "musicBrainzArtistId"),
-                fetchedAtMs = json.optLong("fetchedAtMs", 0L)
+                fetchedAtMs = json.optLong("fetchedAtMs", 0L),
+                cacheVersion = json.optInt("cacheVersion", LEGACY_CACHE_VERSION)
             )
         } catch (e: Exception) {
             AppLogger.w(TAG, "Failed reading cached artist metadata for $artistName: ${e.message}")
@@ -245,6 +385,7 @@ open class ArtistMetadataCache(
                 metadata.label?.let { put("label", it) }
                 metadata.musicBrainzArtistId?.let { put("musicBrainzArtistId", it) }
                 put("fetchedAtMs", metadata.fetchedAtMs)
+                put("cacheVersion", metadata.cacheVersion)
             }
             val targetFile = File(dir, METADATA_FILE_NAME)
             val tempFile = File(dir, "$METADATA_FILE_NAME.tmp")
@@ -258,11 +399,22 @@ open class ArtistMetadataCache(
         }
     }
 
+    private fun deleteLocalImages(key: String) {
+        val dir = artistDirForKey(key)
+        if (!dir.exists()) return
+        dir.listFiles()?.forEach { file ->
+            if (file.name.startsWith("artist_image.")) {
+                file.delete()
+            }
+        }
+    }
+
     private fun saveImageFile(key: String, bytes: ByteArray, ext: String): String? {
         if (bytes.isEmpty()) return null
         return try {
             val dir = artistDirForKey(key)
             if (!dir.exists()) dir.mkdirs()
+            deleteLocalImages(key)
             val targetFile = File(dir, "artist_image.$ext")
             val tempFile = File(dir, "artist_image.$ext.tmp")
             tempFile.writeBytes(bytes)
@@ -293,6 +445,7 @@ open class ArtistMetadataCache(
                 val bio = AudioDbRepository.extractAudioDbBio(firstArtist)
                 val thumb = AudioDbRepository.extractAudioDbImageUrl(firstArtist)
                 val lastModified = runCatching { artistJsonFile.lastModified() }.getOrDefault(0L)
+                val safCacheVersion = root.optInt("cacheVersion", LEGACY_CACHE_VERSION)
                 CachedArtistMetadata(
                     artistName = AudioDbRepository.cleanJsonString(firstArtist, "strArtist") ?: artistName,
                     biography = bio,
@@ -305,7 +458,8 @@ open class ArtistMetadataCache(
                         ?: AudioDbRepository.cleanJsonString(firstArtist, "intBornYear"),
                     label = AudioDbRepository.cleanJsonString(firstArtist, "strLabel"),
                     musicBrainzArtistId = AudioDbRepository.cleanJsonString(firstArtist, "strMusicBrainzID"),
-                    fetchedAtMs = if (lastModified > 0L) lastModified else 0L
+                    fetchedAtMs = if (lastModified > 0L) lastModified else 0L,
+                    cacheVersion = safCacheVersion
                 )
             }
         } catch (e: Exception) {
@@ -318,29 +472,44 @@ open class ArtistMetadataCache(
         artistName: String,
         outputFolderUriString: String,
         cached: CachedArtistMetadata,
-        fetchedRemote: ArtistMetadataResult
+        fetchedRemote: ArtistMetadataResult,
+        overwriteExisting: Boolean,
+        cacheVersion: Int
     ) {
         try {
             val parentDir = treeDirectoryResolver(outputFolderUriString) ?: return
             val artistDir = findArtistDirInSaf(parentDir, artistName) ?: return
             val existingFile = artistDir.findFile("artist.json")
-            val shouldWrite = if (existingFile == null) {
-                true
-            } else {
-                val existingSaf = readFromSafArtistJson(artistName, outputFolderUriString)
-                (existingSaf?.biography.isNullOrBlank() && !cached.biography.isNullOrBlank()) ||
-                    (existingSaf?.remoteImageUrl.isNullOrBlank() && !cached.remoteImageUrl.isNullOrBlank())
+            val shouldWrite = when {
+                existingFile == null -> true
+                overwriteExisting -> true
+                else -> {
+                    val existingSaf = readFromSafArtistJson(artistName, outputFolderUriString)
+                    (existingSaf?.biography.isNullOrBlank() && !cached.biography.isNullOrBlank()) ||
+                        (existingSaf?.remoteImageUrl.isNullOrBlank() && !cached.remoteImageUrl.isNullOrBlank())
+                }
             }
             if (!shouldWrite) return
 
-            val mergedPayload = fetchedRemote.copy(
-                biography = cached.biography ?: fetchedRemote.biography,
-                imageUrl = cached.remoteImageUrl ?: fetchedRemote.imageUrl
-            ).toAudioDbJsonString()
+            val basePayload = if (overwriteExisting) {
+                fetchedRemote.copy(
+                    biography = fetchedRemote.biography ?: cached.biography,
+                    imageUrl = fetchedRemote.imageUrl ?: cached.remoteImageUrl
+                ).toAudioDbJsonString()
+            } else {
+                fetchedRemote.copy(
+                    biography = cached.biography ?: fetchedRemote.biography,
+                    imageUrl = cached.remoteImageUrl ?: fetchedRemote.imageUrl
+                ).toAudioDbJsonString()
+            }
+
+            val payloadWithVersion = JSONObject(basePayload).apply {
+                put("cacheVersion", cacheVersion)
+            }.toString()
 
             val targetFile = existingFile ?: artistDir.createFile("application/json", "artist.json") ?: return
             context.contentResolver.openOutputStream(targetFile.uri, "wt")?.use { out ->
-                out.write(mergedPayload.toByteArray(Charsets.UTF_8))
+                out.write(payloadWithVersion.toByteArray(Charsets.UTF_8))
             }
         } catch (e: Exception) {
             AppLogger.w(TAG, "Failed syncing artist.json to SAF for $artistName: ${e.message}")
@@ -368,6 +537,7 @@ open class ArtistMetadataCache(
 
     internal fun clearMemoryCache() {
         memoryCache.clear()
+        reverifyAttemptedMs.clear()
     }
 
     companion object {
@@ -375,6 +545,8 @@ open class ArtistMetadataCache(
         private const val METADATA_FILE_NAME = "metadata.json"
         private const val MISSING_FIELD_RETRY_COOLDOWN_MS = 12L * 60L * 60L * 1000L // 12 hours
         private const val FULL_REFRESH_TTL_MS = 30L * 24L * 60L * 60L * 1000L // 30 days
+        internal const val LEGACY_CACHE_VERSION = 1
+        internal const val CURRENT_CACHE_VERSION = 2
 
         internal fun normalizeKey(artistName: String): String? {
             val normalized = AudioDbRepository.normalizeForComparison(artistName)

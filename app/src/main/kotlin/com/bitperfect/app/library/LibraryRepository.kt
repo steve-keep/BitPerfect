@@ -716,30 +716,75 @@ open class LibraryRepository(
         return artistMetadataCache.ensureCached(artistName, outputFolderUriString, forceRefresh)
     }
 
+    open suspend fun fetchAndCacheArtistMetadata(
+        artistName: String,
+        outputFolderUriString: String?,
+        forceRefresh: Boolean,
+        albumTitles: List<String>
+    ): CachedArtistMetadata? {
+        return if (albumTitles.isEmpty()) {
+            fetchAndCacheArtistMetadata(artistName, outputFolderUriString, forceRefresh)
+        } else {
+            artistMetadataCache.ensureCached(artistName, outputFolderUriString, forceRefresh, albumTitles)
+        }
+    }
+
     open suspend fun prefetchArtistsMetadata(
         artistNames: List<String>,
         outputFolderUriString: String?,
         forceRefresh: Boolean = false
+    ): Boolean = prefetchArtistsMetadata(
+        artistNames = artistNames,
+        outputFolderUriString = outputFolderUriString,
+        forceRefresh = forceRefresh,
+        albumTitlesByArtist = emptyMap()
+    )
+
+    open suspend fun prefetchArtistsMetadata(
+        artistNames: List<String>,
+        outputFolderUriString: String?,
+        forceRefresh: Boolean,
+        albumTitlesByArtist: Map<String, List<String>>
     ): Boolean {
         val uniqueNames = artistNames.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         if (uniqueNames.isEmpty()) return false
 
         var anyUpdated = false
         for (name in uniqueNames) {
+            val albums = albumTitlesByArtist[name].orEmpty()
             val before = artistMetadataCache.getCachedMetadata(name, outputFolderUriString)
+            val needsLegacyReverify = before != null &&
+                before.cacheVersion < ArtistMetadataCache.CURRENT_CACHE_VERSION &&
+                albums.isNotEmpty()
             val needsFetch = forceRefresh ||
                 before == null ||
+                needsLegacyReverify ||
                 before.biography.isNullOrBlank() ||
                 before.remoteImageUrl.isNullOrBlank() ||
                 !before.hasValidLocalImage()
             if (needsFetch) {
-                val after = artistMetadataCache.ensureCached(name, outputFolderUriString, forceRefresh)
+                val after = if (albums.isNotEmpty()) {
+                    artistMetadataCache.ensureCached(name, outputFolderUriString, forceRefresh, albums)
+                } else {
+                    artistMetadataCache.ensureCached(name, outputFolderUriString, forceRefresh)
+                }
                 if (after != null && after != before) {
                     anyUpdated = true
                 }
             }
         }
         return anyUpdated
+    }
+
+    open suspend fun clearArtistMetadata(
+        artistName: String,
+        outputFolderUriString: String?
+    ): Boolean {
+        return artistMetadataCache.clearArtistCache(artistName, outputFolderUriString)
+    }
+
+    open suspend fun clearAllArtistMetadata(outputFolderUriString: String?): Int {
+        return artistMetadataCache.clearAllArtistCaches(outputFolderUriString)
     }
 
     open fun getTracksForAlbum(albumId: Long, outputFolderUriString: String?): Pair<List<TrackInfo>, Int?> {

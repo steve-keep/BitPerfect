@@ -267,4 +267,251 @@ class AudioDbRepositoryTest {
         assertNull(repo.downloadImageBytes("https://example.com/missing.jpg"))
         assertNull(repo.downloadImageBytes("   "))
     }
+
+    @Test
+    fun `fetchArtistMetadata rejects John Bush partial match and verifies Bush using AudioDB albums`() = runBlocking {
+        val mockEngine = MockEngine { request ->
+            val urlStr = request.url.toString()
+            when {
+                urlStr.contains("theaudiodb.com") && urlStr.contains("/search.php") -> respond(
+                    content = """
+                        {
+                          "artists": [
+                            {
+                              "idArtist": "111",
+                              "strArtist": "John Bush",
+                              "strBiographyEN": "John Bush is an American heavy metal singer.",
+                              "strArtistThumb": "https://example.com/john-bush.jpg"
+                            },
+                            {
+                              "idArtist": "222",
+                              "strArtist": "Bush",
+                              "strBiographyEN": "Bush are an English rock band formed in London in 1992.",
+                              "strArtistThumb": "https://example.com/bush-band.jpg"
+                            }
+                          ]
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                urlStr.contains("theaudiodb.com") && urlStr.contains("/album.php?i=222") -> respond(
+                    content = """
+                        {
+                          "album": [
+                            {"strAlbum": "Sixteen Stone"},
+                            {"strAlbum": "Razorblade Suitcase (Remastered)"}
+                          ]
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+
+        val repo = AudioDbRepository(mockEngine)
+        val result = repo.fetchArtistMetadata(
+            artistName = "Bush",
+            albumTitles = listOf("Razorblade Suitcase", "The Science of Things")
+        )
+
+        assertNotNull(result)
+        assertEquals("Bush", result!!.artistName)
+        assertEquals("Bush are an English rock band formed in London in 1992.", result.biography)
+        assertEquals("https://example.com/bush-band.jpg", result.imageUrl)
+    }
+
+    @Test
+    fun `fetchArtistMetadata uses MusicBrainz release-group and Wikipedia album verification when AudioDB mismatches albums`() = runBlocking {
+        val mockEngine = MockEngine { request ->
+            val urlStr = request.url.toString()
+            val host = request.url.host
+            val path = request.url.encodedPath
+            when {
+                host.contains("theaudiodb.com") && path.contains("search.php") -> respond(
+                    content = """
+                        {
+                          "artists": [
+                            {
+                              "idArtist": "999",
+                              "strArtist": "Bush",
+                              "strBiographyEN": "Wrong namesaked singer called Bush.",
+                              "strArtistThumb": "https://example.com/wrong-bush.jpg"
+                            }
+                          ]
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                host.contains("theaudiodb.com") && urlStr.contains("album.php?i=999") -> respond(
+                    content = """{"album": [{"strAlbum": "Completely Unrelated Album"}]}""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                host.contains("theaudiodb.com") && urlStr.contains("artist-mb.php?i=mb-bush-band") -> respond(
+                    content = """{"artists": null}""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                host.contains("musicbrainz.org") && path.contains("/ws/2/release-group") -> respond(
+                    content = """
+                        {
+                          "release-groups": [
+                            {
+                              "title": "Razorblade Suitcase",
+                              "artist-credit": [
+                                {
+                                  "artist": {
+                                    "id": "mb-bush-band",
+                                    "name": "Bush",
+                                    "disambiguation": "English rock band"
+                                  }
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                host.contains("musicbrainz.org") && path.contains("/ws/2/artist/mb-bush-band") -> respond(
+                    content = """
+                        {
+                          "relations": [
+                            {
+                              "url": {
+                                "resource": "https://en.wikipedia.org/wiki/Bush_(British_band)"
+                              }
+                            }
+                          ]
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                host.contains("en.wikipedia.org") && path.contains("Bush_%28British_band%29") -> respond(
+                    content = """
+                        {
+                          "type": "standard",
+                          "title": "Bush (British band)",
+                          "description": "English rock band",
+                          "extract": "Bush are an English post-grunge rock band formed in London in 1992.",
+                          "thumbnail": {
+                            "source": "https://upload.wikimedia.org/bush-live.jpg"
+                          }
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+
+        val repo = AudioDbRepository(mockEngine)
+        val result = repo.fetchArtistMetadata(
+            artistName = "Bush",
+            albumTitles = listOf("Razorblade Suitcase", "The Science of Things")
+        )
+
+        assertNotNull(result)
+        assertEquals("mb-bush-band", result!!.musicBrainzArtistId)
+        assertEquals("Bush are an English post-grunge rock band formed in London in 1992.", result.biography)
+        assertEquals("https://upload.wikimedia.org/bush-live.jpg", result.imageUrl)
+    }
+
+    @Test
+    fun `fetchArtistMetadata ignores Wikipedia search hit John Bush for Bush and resolves Deezer by album`() = runBlocking {
+        val mockEngine = MockEngine { request ->
+            val host = request.url.host
+            val path = request.url.encodedPath
+            when {
+                host.contains("theaudiodb.com") -> respond(
+                    content = """{"artists": null}""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                host.contains("musicbrainz.org") -> respondError(HttpStatusCode.NotFound)
+                host.contains("en.wikipedia.org") && path.endsWith("/page/summary/Bush") -> respond(
+                    content = """{"type": "disambiguation", "title": "Bush"}""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                host.contains("en.wikipedia.org") && path.contains("/w/api.php") -> respond(
+                    content = """
+                        {
+                          "query": {
+                            "search": [
+                              {
+                                "title": "John Bush (musician)",
+                                "snippet": "John Bush is an American heavy metal singer."
+                              },
+                              {
+                                "title": "Bush (British band)",
+                                "snippet": "English rock band known for Razorblade Suitcase."
+                              }
+                            ]
+                          }
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                host.contains("en.wikipedia.org") && path.contains("John_Bush") -> respond(
+                    content = """
+                        {
+                          "type": "standard",
+                          "title": "John Bush (musician)",
+                          "description": "American singer",
+                          "extract": "John Bush is an American heavy metal singer."
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                host.contains("en.wikipedia.org") && path.contains("Bush_%28British_band%29") -> respond(
+                    content = """
+                        {
+                          "type": "standard",
+                          "title": "Bush (British band)",
+                          "description": "British rock band",
+                          "extract": "Bush are an English rock band formed in 1992."
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                host.contains("api.deezer.com") && path.contains("/search/album") -> respond(
+                    content = """
+                        {
+                          "data": [
+                            {
+                              "title": "Razorblade Suitcase",
+                              "artist": {
+                                "id": 444,
+                                "name": "Bush",
+                                "picture_xl": "https://cdn.deezer.com/bush-band-xl.jpg"
+                              }
+                            }
+                          ]
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                else -> respondError(HttpStatusCode.NotFound)
+            }
+        }
+
+        val repo = AudioDbRepository(mockEngine)
+        val result = repo.fetchArtistMetadata("Bush", listOf("Razorblade Suitcase"))
+
+        assertNotNull(result)
+        assertEquals("Bush are an English rock band formed in 1992.", result!!.biography)
+        assertEquals("https://cdn.deezer.com/bush-band-xl.jpg", result.imageUrl)
+    }
 }

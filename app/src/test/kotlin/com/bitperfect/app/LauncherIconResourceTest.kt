@@ -54,4 +54,26 @@ class LauncherIconResourceTest {
             }
         }
     }
+
+    @Test
+    fun `updated launcher foreground and splash logo have opaque center and matching dark backdrop`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        assertEquals(0xFF08110D.toInt(), ContextCompat.getColor(context, R.color.splashscreen_background))
+
+        val adaptive = ContextCompat.getDrawable(context, R.mipmap.ic_launcher) as AdaptiveIconDrawable
+        val fgBitmap = (adaptive.foreground as BitmapDrawable).bitmap
+        assertEquals("Top-left corner of adaptive foreground should be transparent", 0, android.graphics.Color.alpha(fgBitmap.getPixel(0, 0)))
+        assertTrue(
+            "Center of adaptive foreground should be opaque",
+            android.graphics.Color.alpha(fgBitmap.getPixel(fgBitmap.width / 2, fgBitmap.height / 2)) > 200
+        )
+
+        val splashLogo = ContextCompat.getDrawable(context, R.drawable.app_logo) as BitmapDrawable
+        val logoBitmap = splashLogo.bitmap
+        assertEquals("Top-left corner of splash logo should be transparent", 0, android.graphics.Color.alpha(logoBitmap.getPixel(0, 0)))
+        assertTrue(
+            "Center of splash logo should be opaque",
+            android.graphics.Color.alpha(logoBitmap.getPixel(logoBitmap.width / 2, logoBitmap.height / 2)) > 200
+        )
+    }
 }

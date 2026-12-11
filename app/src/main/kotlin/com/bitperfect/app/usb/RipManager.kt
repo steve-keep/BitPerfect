@@ -1510,7 +1510,8 @@ internal suspend fun ripTrack(
             try {
                 val existingFile = artistDir.findFile("artist.json")
                 if (existingFile == null) {
-                    val responseBody = audioDbRepository.fetchArtist(metadata.artistName)
+                    val albumHint = listOfNotNull(metadata.albumTitle.takeIf { it.isNotBlank() })
+                    val responseBody = audioDbRepository.fetchArtist(metadata.artistName, albumHint)
                     if (responseBody != null) {
                         val file = artistDir.createFile("application/json", "artist.json")
                         if (file != null) {

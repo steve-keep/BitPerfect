@@ -204,15 +204,131 @@ class ArtistMetadataCacheTest {
         assertEquals("Newly discovered indie artist.", resolved!!.biography)
     }
 
+    @Test
+    fun `ensureCached upgrades v1 cached entry with album titles and overwrites stale SAF artist json`() = runTest {
+        val safRoot = tempFolder.newFolder("MusicUpgrade")
+        val artistDir = File(safRoot, "Bush").apply { mkdirs() }
+        File(artistDir, "artist.json").writeText(
+            """
+            {
+              "artists": [
+                {
+                  "strArtist": "Bush",
+                  "strBiographyEN": "John Bush is an American heavy metal singer.",
+                  "strArtistThumb": "https://example.com/john-bush.jpg"
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+
+        val nowMs = 20_000_000L
+        val fakeRepo = FakeAudioDbRepository(
+            metadataResult = ArtistMetadataResult(
+                artistName = "Bush",
+                biography = "Bush are an English rock band formed in London.",
+                imageUrl = "https://example.com/bush-band.png"
+            ),
+            imageBytesResult = byteArrayOf(5, 4, 3, 2, 1) to "png"
+        )
+
+        val cache = ArtistMetadataCache(
+            context = application,
+            audioDbRepository = fakeRepo,
+            cacheRootDir = cacheRootDir,
+            clockMs = { nowMs },
+            treeDirectoryResolver = { DocumentFile.fromFile(safRoot) }
+        )
+
+        val upgraded = cache.ensureCached(
+            artistName = "Bush",
+            outputFolderUriString = "file://${safRoot.absolutePath}",
+            forceRefresh = false,
+            albumTitles = listOf("Razorblade Suitcase", "The Science of Things")
+        )
+
+        assertNotNull(upgraded)
+        assertEquals(ArtistMetadataCache.CURRENT_CACHE_VERSION, upgraded!!.cacheVersion)
+        assertEquals("Bush are an English rock band formed in London.", upgraded.biography)
+        assertEquals("https://example.com/bush-band.png", upgraded.remoteImageUrl)
+        assertEquals(listOf("Razorblade Suitcase", "The Science of Things"), fakeRepo.lastAlbumTitles)
+
+        val updatedSaf = JSONObject(File(artistDir, "artist.json").readText())
+        assertEquals(ArtistMetadataCache.CURRENT_CACHE_VERSION, updatedSaf.getInt("cacheVersion"))
+        val safEntry = updatedSaf.getJSONArray("artists").getJSONObject(0)
+        assertEquals("Bush are an English rock band formed in London.", safEntry.getString("strBiographyEN"))
+        assertEquals("https://example.com/bush-band.png", safEntry.getString("strArtistThumb"))
+
+        // Subsequent call does not re-fetch now that entry is cacheVersion 2
+        cache.ensureCached(
+            artistName = "Bush",
+            outputFolderUriString = "file://${safRoot.absolutePath}",
+            forceRefresh = false,
+            albumTitles = listOf("Razorblade Suitcase", "The Science of Things")
+        )
+        assertEquals(1, fakeRepo.metadataCalls)
+    }
+
+    @Test
+    fun `clearArtistCache and clearAllArtistCaches remove memory, disk, and SAF artist json`() = runTest {
+        val safRoot = tempFolder.newFolder("MusicClear")
+        val bushDir = File(safRoot, "Bush").apply { mkdirs() }
+        val queenDir = File(safRoot, "Queen").apply { mkdirs() }
+
+        val fakeRepo = FakeAudioDbRepository(
+            metadataResult = ArtistMetadataResult(
+                artistName = "Bush",
+                biography = "Bio",
+                imageUrl = "https://example.com/bush.jpg"
+            ),
+            imageBytesResult = byteArrayOf(1, 2, 3) to "jpg"
+        )
+        val cache = ArtistMetadataCache(
+            context = application,
+            audioDbRepository = fakeRepo,
+            cacheRootDir = cacheRootDir,
+            treeDirectoryResolver = { DocumentFile.fromFile(safRoot) }
+        )
+
+        cache.ensureCached("Bush", "file://${safRoot.absolutePath}")
+        fakeRepo.metadataResult = ArtistMetadataResult("Queen", "Queen Bio", "https://example.com/queen.jpg")
+        cache.ensureCached("Queen", "file://${safRoot.absolutePath}")
+
+        assertNotNull(cache.getCachedMetadata("Bush", "file://${safRoot.absolutePath}"))
+        assertTrue(File(bushDir, "artist.json").exists())
+
+        val clearedSingle = cache.clearArtistCache("Bush", "file://${safRoot.absolutePath}")
+        assertTrue(clearedSingle)
+        assertNull(cache.getCachedMetadata("Bush", "file://${safRoot.absolutePath}"))
+        assertTrue(!File(bushDir, "artist.json").exists())
+        assertNotNull(cache.getCachedMetadata("Queen", "file://${safRoot.absolutePath}"))
+
+        val clearedAll = cache.clearAllArtistCaches("file://${safRoot.absolutePath}")
+        assertTrue(clearedAll >= 1)
+        assertNull(cache.getCachedMetadata("Queen", "file://${safRoot.absolutePath}"))
+        assertTrue(!File(queenDir, "artist.json").exists())
+    }
+
     private class FakeAudioDbRepository(
         var metadataResult: ArtistMetadataResult? = null,
         var imageBytesResult: Pair<ByteArray, String>? = null
     ) : AudioDbRepository() {
         var metadataCalls = 0
         var imageDownloadCalls = 0
+        var lastAlbumTitles: List<String> = emptyList()
 
         override suspend fun fetchArtistMetadata(artistName: String): ArtistMetadataResult? {
             metadataCalls++
+            lastAlbumTitles = emptyList()
+            return metadataResult
+        }
+
+        override suspend fun fetchArtistMetadata(
+            artistName: String,
+            albumTitles: List<String>
+        ): ArtistMetadataResult? {
+            metadataCalls++
+            lastAlbumTitles = albumTitles
             return metadataResult
         }
 

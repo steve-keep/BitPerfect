@@ -175,6 +175,8 @@ open class AppViewModel(
     val selectedArtistBio: StateFlow<String?> = _selectedArtistBio
     private val _selectedArtistThumbnail = MutableStateFlow<String?>(null)
     val selectedArtistThumbnail: StateFlow<String?> = _selectedArtistThumbnail
+    private val _isRefreshingArtistMetadata = MutableStateFlow(false)
+    open val isRefreshingArtistMetadata: StateFlow<Boolean> = _isRefreshingArtistMetadata.asStateFlow()
 
     val activeDevice: StateFlow<OutputDevice> = outputRepository.activeDevice
     val availableDevices: StateFlow<List<OutputDevice>> = outputRepository.availableDevices
@@ -972,11 +974,14 @@ open class AppViewModel(
     private fun prefetchArtistsInBackground(loadedArtists: List<ArtistInfo>, uriString: String?) {
         if (loadedArtists.isEmpty()) return
         if (prefetchArtistsJob?.isActive == true) return
+        val albumTitlesByArtist = loadedArtists.associate { it.name to it.albums.map { album -> album.title } }
         prefetchArtistsJob = viewModelScope.launch(ioDispatcher) {
             val updated = runCatching {
                 libraryRepository.prefetchArtistsMetadata(
                     artistNames = loadedArtists.map { it.name },
-                    outputFolderUriString = uriString
+                    outputFolderUriString = uriString,
+                    forceRefresh = false,
+                    albumTitlesByArtist = albumTitlesByArtist
                 )
             }.getOrDefault(false)
             if (updated) {
@@ -985,39 +990,42 @@ open class AppViewModel(
                     val refreshedThumb = libraryRepository.getArtistInAppThumbnailModel(activeArtist.name, uriString)
                         ?: libraryRepository.getArtistThumbnailUrl(activeArtist.name, uriString)
                     val refreshedBio = libraryRepository.getArtistBio(activeArtist.name, uriString)
-                    if (!refreshedThumb.isNullOrBlank()) _selectedArtistThumbnail.value = refreshedThumb
-                    if (!refreshedBio.isNullOrBlank()) _selectedArtistBio.value = refreshedBio
+                    _selectedArtistThumbnail.value = refreshedThumb
+                    _selectedArtistBio.value = refreshedBio
                 }
-                val recent = libraryRepository.getRecentlyPlayedAlbums(uriString, 50)
-                if (recent.isNotEmpty()) {
-                    val artistCounts = mutableMapOf<String, Int>()
-                    for ((artistInfo, _) in recent) {
-                        artistCounts[artistInfo.name] = artistCounts.getOrDefault(artistInfo.name, 0) + 1
-                    }
-                    val processedArtists = mutableSetOf<String>()
-                    val refreshedItems = mutableListOf<com.bitperfect.app.library.RecentlyPlayedItem>()
-                    for ((artistInfo, albumInfo) in recent) {
-                        if (refreshedItems.size >= 10) break
-                        val count = artistCounts.getOrDefault(artistInfo.name, 0)
-                        if (count > 1) {
-                            if (processedArtists.contains(artistInfo.name)) continue
-                            val thumbnailUrl = libraryRepository.getArtistInAppThumbnailModel(artistInfo.name, uriString)
-                                ?: libraryRepository.getArtistThumbnailUrl(artistInfo.name, uriString)
-                            if (thumbnailUrl != null) {
-                                refreshedItems.add(com.bitperfect.app.library.RecentlyPlayedItem.ArtistGroupItem(artistInfo.name, thumbnailUrl))
-                                processedArtists.add(artistInfo.name)
-                            } else {
-                                refreshedItems.add(com.bitperfect.app.library.RecentlyPlayedItem.AlbumItem(albumInfo))
-                            }
-                        } else {
-                            refreshedItems.add(com.bitperfect.app.library.RecentlyPlayedItem.AlbumItem(albumInfo))
-                        }
-                    }
-                    if (refreshedItems.isNotEmpty()) {
-                        _recentlyPlayedAlbums.value = refreshedItems
-                    }
-                }
+                refreshRecentlyPlayedArtistThumbnails(uriString)
             }
+        }
+    }
+
+    private fun refreshRecentlyPlayedArtistThumbnails(uriString: String?) {
+        val recent = libraryRepository.getRecentlyPlayedAlbums(uriString, 50)
+        if (recent.isEmpty()) return
+        val artistCounts = mutableMapOf<String, Int>()
+        for ((artistInfo, _) in recent) {
+            artistCounts[artistInfo.name] = artistCounts.getOrDefault(artistInfo.name, 0) + 1
+        }
+        val processedArtists = mutableSetOf<String>()
+        val refreshedItems = mutableListOf<com.bitperfect.app.library.RecentlyPlayedItem>()
+        for ((artistInfo, albumInfo) in recent) {
+            if (refreshedItems.size >= 10) break
+            val count = artistCounts.getOrDefault(artistInfo.name, 0)
+            if (count > 1) {
+                if (processedArtists.contains(artistInfo.name)) continue
+                val thumbnailUrl = libraryRepository.getArtistInAppThumbnailModel(artistInfo.name, uriString)
+                    ?: libraryRepository.getArtistThumbnailUrl(artistInfo.name, uriString)
+                if (thumbnailUrl != null) {
+                    refreshedItems.add(com.bitperfect.app.library.RecentlyPlayedItem.ArtistGroupItem(artistInfo.name, thumbnailUrl))
+                    processedArtists.add(artistInfo.name)
+                } else {
+                    refreshedItems.add(com.bitperfect.app.library.RecentlyPlayedItem.AlbumItem(albumInfo))
+                }
+            } else {
+                refreshedItems.add(com.bitperfect.app.library.RecentlyPlayedItem.AlbumItem(albumInfo))
+            }
+        }
+        if (refreshedItems.isNotEmpty()) {
+            _recentlyPlayedAlbums.value = refreshedItems
         }
     }
 
@@ -1087,8 +1095,13 @@ open class AppViewModel(
                     _similarArtists.value = libraryRepository.getSimilarArtists(artist.name, folderUri)
                 }
 
+                val albumTitles = artist.albums.map { it.title }
                 val cachedEntry = runCatching {
-                    libraryRepository.fetchAndCacheArtistMetadata(artist.name, folderUri)
+                    if (albumTitles.isNotEmpty()) {
+                        libraryRepository.fetchAndCacheArtistMetadata(artist.name, folderUri, false, albumTitles)
+                    } else {
+                        libraryRepository.fetchAndCacheArtistMetadata(artist.name, folderUri, false)
+                    }
                 }.getOrNull()
 
                 if (cachedEntry != null && _selectedArtist.value?.id == artist.id) {
@@ -1104,6 +1117,83 @@ open class AppViewModel(
                     }
                 }
             }
+        }
+    }
+
+    open fun refreshSelectedArtistMetadata() {
+        val artist = _selectedArtist.value ?: return
+        val sample = previewSampleData
+        if (sample != null && com.bitperfect.app.library.PreviewSampleLibrary.isSampleId(artist.id)) {
+            _uiEvent.tryEmit("Sample preview artist cannot be refreshed")
+            return
+        }
+        selectArtistJob?.cancel()
+        val folderUri = settingsManager.outputFolderUri
+        val albumTitles = artist.albums.map { it.title }
+        selectArtistJob = viewModelScope.launch(ioDispatcher) {
+            _isRefreshingArtistMetadata.value = true
+            try {
+                libraryRepository.clearArtistMetadata(artist.name, folderUri)
+                if (_selectedArtist.value?.id == artist.id) {
+                    _selectedArtistThumbnail.value = null
+                    _selectedArtistBio.value = null
+                }
+                val refreshed = runCatching {
+                    if (albumTitles.isNotEmpty()) {
+                        libraryRepository.fetchAndCacheArtistMetadata(artist.name, folderUri, true, albumTitles)
+                    } else {
+                        libraryRepository.fetchAndCacheArtistMetadata(artist.name, folderUri, true)
+                    }
+                }.getOrNull()
+                if (_selectedArtist.value?.id == artist.id) {
+                    _selectedArtistThumbnail.value = refreshed?.bestInAppImageModel() ?: refreshed?.bestRemoteImageUrl()
+                    _selectedArtistBio.value = refreshed?.biography?.takeIf { it.isNotBlank() }
+                }
+                refreshRecentlyPlayedArtistThumbnails(folderUri)
+                if (refreshed != null) {
+                    _uiEvent.tryEmit("Updated info for ${artist.name}")
+                } else {
+                    _uiEvent.tryEmit("Cleared cached info; no verified match found for ${artist.name}")
+                }
+            } finally {
+                _isRefreshingArtistMetadata.value = false
+            }
+        }
+    }
+
+    open fun clearSelectedArtistMetadata() {
+        val artist = _selectedArtist.value ?: return
+        val sample = previewSampleData
+        if (sample != null && com.bitperfect.app.library.PreviewSampleLibrary.isSampleId(artist.id)) {
+            _uiEvent.tryEmit("Sample preview artist has no cached metadata")
+            return
+        }
+        selectArtistJob?.cancel()
+        _isRefreshingArtistMetadata.value = false
+        _selectedArtistThumbnail.value = null
+        _selectedArtistBio.value = null
+        val folderUri = settingsManager.outputFolderUri
+        selectArtistJob = viewModelScope.launch(ioDispatcher) {
+            libraryRepository.clearArtistMetadata(artist.name, folderUri)
+            refreshRecentlyPlayedArtistThumbnails(folderUri)
+            _uiEvent.tryEmit("Cleared cached info for ${artist.name}")
+        }
+    }
+
+    open fun clearAllArtistMetadataCache() {
+        prefetchArtistsJob?.cancel()
+        selectArtistJob?.cancel()
+        _isRefreshingArtistMetadata.value = false
+        val activeArtist = _selectedArtist.value
+        if (activeArtist != null && !com.bitperfect.app.library.PreviewSampleLibrary.isSampleId(activeArtist.id)) {
+            _selectedArtistThumbnail.value = null
+            _selectedArtistBio.value = null
+        }
+        val folderUri = settingsManager.outputFolderUri
+        viewModelScope.launch(ioDispatcher) {
+            libraryRepository.clearAllArtistMetadata(folderUri)
+            refreshRecentlyPlayedArtistThumbnails(folderUri)
+            _uiEvent.tryEmit("Cleared cached info for all artists")
         }
     }
 
@@ -1627,7 +1717,8 @@ open class AppViewModel(
                     libraryRepository.prefetchArtistsMetadata(
                         artistNames = currentArtists.map { it.name },
                         outputFolderUriString = folderUri,
-                        forceRefresh = true
+                        forceRefresh = true,
+                        albumTitlesByArtist = currentArtists.associate { it.name to it.albums.map { album -> album.title } }
                     )
                 }
             }
@@ -1776,8 +1867,17 @@ open class AppViewModel(
                 return@withContext cached
             }
         }
+        val matchedArtistAlbums = _artists.value
+            .firstOrNull { it.name.equals(artistName, ignoreCase = true) }
+            ?.albums
+            ?.map { it.title }
+            .orEmpty()
         val fetched = runCatching {
-            libraryRepository.fetchAndCacheArtistMetadata(artistName, folderUri)
+            if (matchedArtistAlbums.isNotEmpty()) {
+                libraryRepository.fetchAndCacheArtistMetadata(artistName, folderUri, false, matchedArtistAlbums)
+            } else {
+                libraryRepository.fetchAndCacheArtistMetadata(artistName, folderUri)
+            }
         }.getOrNull()
         fetched?.bestInAppImageModel()
             ?: fetched?.bestRemoteImageUrl()

@@ -2,6 +2,7 @@ package com.bitperfect.app.ui
 
 import android.app.Application
 import android.content.Context
+import androidx.lifecycle.viewModelScope
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import androidx.test.core.app.ApplicationProvider
@@ -21,6 +22,7 @@ import com.google.common.util.concurrent.Futures
 import com.google.common.util.concurrent.ListenableFuture
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -105,6 +107,7 @@ class AppViewModelTest {
     @OptIn(ExperimentalCoroutinesApi::class)
     @After
     fun teardown() {
+        viewModel.viewModelScope.cancel()
         Dispatchers.resetMain()
         val field = DeviceStateManager::class.java.getDeclaredField("driveStatus")
         field.isAccessible = true
@@ -173,7 +176,7 @@ class AppViewModelTest {
             org.mockito.Mockito.`when`(mockPlayerRepo.isPlaying).thenReturn(MutableStateFlow(false))
         org.mockito.Mockito.`when`(mockPlayerRepo.currentTimeline).thenReturn(MutableStateFlow(emptyList()))
         org.mockito.Mockito.`when`(mockPlayerRepo.positionMs).thenReturn(MutableStateFlow(0L))
-            AppViewModel(application, mockPlayerRepo, fakeOutputRepository(application, mockPlayerRepo), org.mockito.Mockito.mock(com.bitperfect.app.library.LibraryRepository::class.java).apply {
+            val secondaryVm = AppViewModel(application, mockPlayerRepo, fakeOutputRepository(application, mockPlayerRepo), org.mockito.Mockito.mock(com.bitperfect.app.library.LibraryRepository::class.java).apply {
                 val libraryUpdatedFlow = kotlinx.coroutines.flow.MutableSharedFlow<Unit>()
                 try {
                     org.mockito.Mockito.`when`(this.onLibraryUpdated).thenReturn(libraryUpdatedFlow)
@@ -181,6 +184,7 @@ class AppViewModelTest {
                     org.mockito.Mockito.doReturn(libraryUpdatedFlow).`when`(this).onLibraryUpdated
                 }
             }, testDispatcher)
+            secondaryVm.viewModelScope.cancel()
         } catch (e: Exception) {
             // Ignore NPE or other initialization errors from real PlayerRepository in tests
         }
@@ -436,6 +440,7 @@ class AppViewModelTest {
 
         job.cancel()
         job.join()
+        vm.viewModelScope.cancel()
 
         (isRippingField.get(ripSession) as MutableStateFlow<Boolean>).value = false
     }
@@ -908,6 +913,7 @@ class AppViewModelTest {
         advanceUntilIdle()
         assertTrue(!vm.showOutputSheet.value)
         io.mockk.verify { mockOutputRepo.stopLiveDiscovery() }
+        vm.viewModelScope.cancel()
     }
 
     @Test
@@ -952,6 +958,7 @@ class AppViewModelTest {
 
         collectJob.cancel()
         collectJob.join()
+        vm.viewModelScope.cancel()
     }
 
     @Test
@@ -986,7 +993,7 @@ class AppViewModelTest {
             fetchedAtMs = 1234L
         )
         org.mockito.Mockito.`when`(
-            mockLibraryRepo.fetchAndCacheArtistMetadata("John Coltrane", null, false)
+            mockLibraryRepo.fetchAndCacheArtistMetadata("John Coltrane", null, false, listOf("A Love Supreme"))
         ).thenReturn(fetchedEntry)
         org.mockito.Mockito.`when`(
             mockLibraryRepo.fetchAndCacheArtistMetadata("Miles Davis", null, false)
@@ -1010,6 +1017,97 @@ class AppViewModelTest {
 
         val similarThumb = vm.resolveSimilarArtistThumbnailUrl("Miles Davis")
         assertEquals("https://example.com/miles.jpg", similarThumb)
+        vm.viewModelScope.cancel()
         tempImageFile.delete()
+    }
+
+    @Test
+    fun testClearAndRefreshSelectedArtistMetadataAndClearAllCache() = runTest(testScheduler) {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val mockOutputRepo = fakeOutputRepository(application, mockRepository)
+        val mockLibraryRepo = org.mockito.Mockito.mock(com.bitperfect.app.library.LibraryRepository::class.java)
+        org.mockito.Mockito.`when`(mockLibraryRepo.onLibraryUpdated).thenReturn(kotlinx.coroutines.flow.MutableSharedFlow())
+
+        val bush = ArtistInfo(
+            id = 77L,
+            name = "Bush",
+            albums = listOf(
+                com.bitperfect.app.library.AlbumInfo(201L, "Razorblade Suitcase", null),
+                com.bitperfect.app.library.AlbumInfo(202L, "The Science of Things", null)
+            )
+        )
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLibrary(org.mockito.Mockito.any())).thenReturn(listOf(bush))
+        org.mockito.Mockito.`when`(mockLibraryRepo.getTotalTracks(org.mockito.Mockito.any())).thenReturn(24)
+        org.mockito.Mockito.`when`(mockLibraryRepo.getRecentlyPlayedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getLatestRippedAlbums(org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getSimilarArtists(org.mockito.Mockito.anyString(), org.mockito.Mockito.any(), org.mockito.Mockito.anyInt())).thenReturn(emptyList())
+        org.mockito.Mockito.`when`(mockLibraryRepo.getArtistInAppThumbnailModel("Bush", null)).thenReturn("https://example.com/john-bush.jpg")
+        org.mockito.Mockito.`when`(mockLibraryRepo.getArtistBio("Bush", null)).thenReturn("John Bush is an American heavy metal singer.")
+        org.mockito.Mockito.`when`(
+            mockLibraryRepo.fetchAndCacheArtistMetadata(
+                "Bush",
+                null,
+                false,
+                listOf("Razorblade Suitcase", "The Science of Things")
+            )
+        ).thenReturn(
+            com.bitperfect.app.library.CachedArtistMetadata(
+                artistName = "Bush",
+                biography = "John Bush is an American heavy metal singer.",
+                remoteImageUrl = "https://example.com/john-bush.jpg"
+            )
+        )
+        org.mockito.Mockito.`when`(
+            mockLibraryRepo.fetchAndCacheArtistMetadata(
+                "Bush",
+                null,
+                true,
+                listOf("Razorblade Suitcase", "The Science of Things")
+            )
+        ).thenReturn(
+            com.bitperfect.app.library.CachedArtistMetadata(
+                artistName = "Bush",
+                biography = "Bush are an English rock band formed in London in 1992.",
+                remoteImageUrl = "https://example.com/bush-band.jpg"
+            )
+        )
+        org.mockito.Mockito.`when`(mockLibraryRepo.clearArtistMetadata("Bush", null)).thenReturn(true)
+        org.mockito.Mockito.`when`(mockLibraryRepo.clearAllArtistMetadata(null)).thenReturn(1)
+
+        val vm = AppViewModel(application, mockRepository, mockOutputRepo, mockLibraryRepo, testDispatcher, lookupMusicBrainz = { null })
+        try {
+            advanceUntilIdle()
+
+            vm.selectArtist("Bush")
+            advanceUntilIdle()
+            assertEquals("John Bush is an American heavy metal singer.", vm.selectedArtistBio.value)
+
+            // Refresh clears old entry and re-fetches with album titles
+            vm.refreshSelectedArtistMetadata()
+            advanceUntilIdle()
+            verify(mockLibraryRepo).clearArtistMetadata("Bush", null)
+            assertEquals("Bush are an English rock band formed in London in 1992.", vm.selectedArtistBio.value)
+            assertEquals("https://example.com/bush-band.jpg", vm.selectedArtistThumbnail.value)
+
+            // Clear single artist clears UI state and repository cache
+            vm.clearSelectedArtistMetadata()
+            advanceUntilIdle()
+            assertNull(vm.selectedArtistBio.value)
+            assertNull(vm.selectedArtistThumbnail.value)
+
+            // Re-populate then test clearAllArtistMetadataCache
+            vm.refreshSelectedArtistMetadata()
+            advanceUntilIdle()
+            assertNotNull(vm.selectedArtistBio.value)
+
+            vm.clearAllArtistMetadataCache()
+            advanceUntilIdle()
+            verify(mockLibraryRepo).clearAllArtistMetadata(null)
+            assertNull(vm.selectedArtistBio.value)
+            assertNull(vm.selectedArtistThumbnail.value)
+        } finally {
+            vm.viewModelScope.cancel()
+            advanceUntilIdle()
+        }
     }
 }

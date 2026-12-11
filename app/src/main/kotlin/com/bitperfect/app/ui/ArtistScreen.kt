@@ -12,7 +12,10 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -30,7 +33,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.style.TextAlign
@@ -51,6 +56,11 @@ fun ArtistScreen(
     val bio by viewModel.selectedArtistBio.collectAsState()
     val totalAlbumsCount by viewModel.totalAlbumsCount.collectAsState()
     val similarArtists by viewModel.similarArtists.collectAsState()
+    @Suppress("USELESS_ELVIS")
+    val refreshingFlow = viewModel.isRefreshingArtistMetadata
+        ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }
+    val isRefreshingArtistMetadata by refreshingFlow.collectAsState()
+    var showMoreMenu by remember { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (artist != null) {
@@ -354,7 +364,7 @@ fun ArtistScreen(
                         Box(
                             modifier = Modifier
                                 .padding(start = 8.dp)
-                                .size(40.dp)
+                                .size(48.dp)
                                 .background(Color.Black.copy(alpha = 0.5f), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
@@ -363,6 +373,72 @@ fun ArtistScreen(
                                     imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                                     contentDescription = "Back",
                                     tint = Color.White
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        Box(
+                            modifier = Modifier.padding(end = 8.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .background(Color.Black.copy(alpha = 0.5f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (isRefreshingArtistMetadata) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .testTag("artist_refresh_progress"),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White
+                                    )
+                                } else {
+                                    IconButton(
+                                        onClick = { showMoreMenu = true },
+                                        modifier = Modifier.testTag("artist_more_options_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.MoreVert,
+                                            contentDescription = stringResource(R.string.artist_menu_more_options),
+                                            tint = Color.White
+                                        )
+                                    }
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showMoreMenu,
+                                onDismissRequest = { showMoreMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.artist_menu_refresh_info)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("artist_refresh_info_menu_item"),
+                                    onClick = {
+                                        showMoreMenu = false
+                                        viewModel.refreshSelectedArtistMetadata()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.artist_menu_clear_cache)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.DeleteSweep,
+                                            contentDescription = null
+                                        )
+                                    },
+                                    modifier = Modifier.testTag("artist_clear_cache_menu_item"),
+                                    onClick = {
+                                        showMoreMenu = false
+                                        viewModel.clearSelectedArtistMetadata()
+                                    }
                                 )
                             }
                         }
