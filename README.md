@@ -2,7 +2,7 @@
 
 Grab a USB CD drive, plug it into your phone, and rip your CDs directly to your Android device—no laptop or desktop computer required.
 
-[More Info](https://steve-keep.github.io/BitPerfect/)
+[More Info](https://steve-keep.github.io/CDPocket/)
 
 ## What CDPocket Does
 

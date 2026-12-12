@@ -22,7 +22,7 @@ export default function Navigation() {
         <div className="flex justify-between h-16">
           <div className="flex items-center">
             <Link href="/" className="flex items-center gap-2.5" onClick={() => setMobileOpen(false)}>
-              <Image src="/BitPerfect/logo.png" alt="CDPocket Logo" width={34} height={34} className="rounded-lg" />
+              <Image src="/CDPocket/logo.png" alt="CDPocket Logo" width={34} height={34} className="rounded-lg" />
               <span className="text-xl font-bold text-primary tracking-tight">CDPocket</span>
             </Link>
           </div>

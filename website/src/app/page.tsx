@@ -6,7 +6,7 @@ export default function Home() {
     <div className="max-w-5xl mx-auto px-4 py-16">
       <div className="flex flex-col items-center text-center space-y-8 mb-16">
         <Image
-          src="/BitPerfect/logo.png"
+          src="/CDPocket/logo.png"
           alt="CDPocket Logo"
           width={180}
           height={180}
