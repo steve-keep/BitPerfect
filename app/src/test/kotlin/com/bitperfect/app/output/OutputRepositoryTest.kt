@@ -359,4 +359,49 @@ class OutputRepositoryTest {
             kotlinx.coroutines.Dispatchers.resetMain()
         }
     }
+
+    @Test
+    fun `refreshActiveRemotePlayback triggers immediate poll on active WiimOutputController`() = runTest {
+        val dispatcher = UnconfinedTestDispatcher(testScheduler)
+        kotlinx.coroutines.Dispatchers.setMain(dispatcher)
+        try {
+            val context = ApplicationProvider.getApplicationContext<BitPerfectApplication>()
+            val wifiSpeaker = com.bitperfect.core.output.OutputDevice.Upnp(
+                udn = "wiim-refresh",
+                friendlyName = "Bedroom WiiM",
+                ipAddress = "192.168.1.77"
+            )
+            val transport = object : WiimOutputController.RemoteHttpTransport {
+                override fun get(url: String, connectTimeoutMs: Int, readTimeoutMs: Int) = 200 to "{}"
+                override fun postSoap(url: String, soapAction: String, envelope: String) = 200 to "<ok/>"
+            }
+            var immediatePollCalls = 0
+            lateinit var testController: WiimOutputController
+
+            val repo = OutputRepository(
+                context = context,
+                playerRepository = mockPlayerRepository,
+                scope = backgroundScope,
+                wiimControllerFactory = { dev, delayProvider, onLost ->
+                    object : WiimOutputController(context, dev, delayProvider, onLost, transport) {
+                        override fun triggerImmediatePoll() {
+                            immediatePollCalls++
+                            super.triggerImmediatePoll()
+                        }
+                    }.also { testController = it }
+                }
+            )
+
+            val track = TrackInfo(1L, "Song", "Artist", "Album", 100_000L, 1, null, null, -1L)
+            org.junit.Assert.assertTrue(repo.switchToAndAwait(wifiSpeaker, listOf(track), 0))
+            val before = immediatePollCalls
+            repo.refreshActiveRemotePlayback()
+
+            assertEquals(before + 1, immediatePollCalls)
+            testController.release()
+            repo.release()
+        } finally {
+            kotlinx.coroutines.Dispatchers.resetMain()
+        }
+    }
 }

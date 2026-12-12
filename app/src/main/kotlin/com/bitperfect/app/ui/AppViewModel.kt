@@ -256,6 +256,10 @@ open class AppViewModel(
         outputRepository.clearSheetError()
     }
 
+    fun refreshActiveOutputPlayback() {
+        outputRepository.refreshActiveRemotePlayback()
+    }
+
     open fun buildPlaybackDiagnosticReport(): String {
         val app = getApplication<Application>()
         return com.bitperfect.app.output.PlaybackDiagnostics.buildReport(

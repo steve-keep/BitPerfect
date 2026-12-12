@@ -118,6 +118,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        appViewModel.refreshActiveOutputPlayback()
         if (!appViewModel.isRipping.value) {
             DeviceStateManager.rescanIfNeeded()
         }

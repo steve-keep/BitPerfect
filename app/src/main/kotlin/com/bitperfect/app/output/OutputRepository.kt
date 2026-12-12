@@ -350,6 +350,10 @@ open class OutputRepository(
         _sheetErrorMessage.value = null
     }
 
+    open fun refreshActiveRemotePlayback() {
+        _activeController.value?.triggerImmediatePoll()
+    }
+
     // --- Playback delegation ---
 
     open suspend fun takeOverAndPlay(tracks: List<TrackInfo>, startIndex: Int) {

@@ -85,7 +85,7 @@ class WiimOutputControllerTest {
         assertFalse(transport.soapActions.any { it.endsWith("#Seek") })
         assertTrue(transport.soapBodies.any { it.contains("protocolInfo=&quot;http-get:*:audio/flac:*&quot;") })
         assertTrue(transport.soapBodies.any { it.contains("/track/2.flac") })
-        assertTrue(transport.getUrls.any { it.contains("setPlayerCmd:loopmode:3") })
+        assertTrue(transport.getUrls.any { it.contains("setPlayerCmd:loopmode:4") })
         assertFalse(transport.getUrls.any { it.contains("playlist.m3u8") })
 
         // Poll returning status=load curpos=0 while paused must not clobber handover timestamp
@@ -198,7 +198,8 @@ class WiimOutputControllerTest {
         assertTrue(transport.getUrls.any { it.endsWith("setPlayerCmd:vol:100") })
 
         controller.setRepeatMode(Player.REPEAT_MODE_ONE)
-        assertTrue(transport.getUrls.any { it.endsWith("setPlayerCmd:loopmode:2") })
+        assertTrue(transport.getUrls.any { it.endsWith("setPlayerCmd:loopmode:4") })
+        assertTrue(transport.soapBodies.any { it.contains("<NextURI>") && it.contains("/track/1.flac</NextURI>") })
 
         controller.release()
         // Idempotent second release does not throw or send duplicate stop
@@ -402,5 +403,206 @@ class WiimOutputControllerTest {
         assertEquals(43_000L, controller.positionMs.value)
 
         controller.release()
+    }
+
+    @Test
+    fun `toLinkPlayLoopMode maps Android repeat and shuffle modes to WiiM LinkPlay loopmode values`() {
+        assertEquals(4, WiimOutputController.toLinkPlayLoopMode(shuffleEnabled = false, repeatMode = Player.REPEAT_MODE_OFF))
+        assertEquals(0, WiimOutputController.toLinkPlayLoopMode(shuffleEnabled = false, repeatMode = Player.REPEAT_MODE_ALL))
+        assertEquals(1, WiimOutputController.toLinkPlayLoopMode(shuffleEnabled = false, repeatMode = Player.REPEAT_MODE_ONE))
+        assertEquals(3, WiimOutputController.toLinkPlayLoopMode(shuffleEnabled = true, repeatMode = Player.REPEAT_MODE_OFF))
+        assertEquals(2, WiimOutputController.toLinkPlayLoopMode(shuffleEnabled = true, repeatMode = Player.REPEAT_MODE_ALL))
+        assertEquals(1, WiimOutputController.toLinkPlayLoopMode(shuffleEnabled = true, repeatMode = Player.REPEAT_MODE_ONE))
+    }
+
+    @Test
+    fun `pollOnce resets speaker loopmode to normal 4 when WiiM reports loop 0 or 1 in single-URI mode`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val transport = RecordingTransport(
+            getHandler = { url ->
+                if (url.contains("getPlayerStatusEx")) {
+                    200 to """{"status":"play","curpos":"5000","vol":"40","loop":"0"}"""
+                } else {
+                    200 to "OK"
+                }
+            }
+        )
+        val controller = WiimOutputController(
+            context = context,
+            device = linkPlayDevice(),
+            transport = transport
+        ).apply {
+            enableAutoPollingForTest = false
+        }
+
+        assertTrue(controller.takeOver(sampleTracks(), startIndex = 0, startPositionMs = 0L, playWhenReady = true))
+        transport.getUrls.clear()
+
+        assertTrue(controller.pollOnce())
+        assertTrue(transport.getUrls.any { it.endsWith("setPlayerCmd:loopmode:4") })
+
+        // Repeated poll within same track only corrects loopmode once
+        transport.getUrls.clear()
+        assertTrue(controller.pollOnce())
+        assertFalse(transport.getUrls.any { it.contains("setPlayerCmd:loopmode:") })
+
+        controller.release()
+    }
+
+    @Test
+    fun `pollOnce detects gapless SetNextAVTransportURI transition via GetPositionInfo and pre-queues track 3 then clears on last track`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val tracks = listOf(
+            TrackInfo(1L, "Track One", "Artist A", "Album X", 180_000L, 1, null, null, 10L),
+            TrackInfo(2L, "Track Two", "Artist A", "Album X", 200_000L, 2, null, null, 10L),
+            TrackInfo(3L, "Track Three", "Artist A", "Album X", 210_000L, 3, null, null, 10L)
+        )
+        var nowMs = 10_000L
+        var statusJson = """{"status":"play","curpos":"175000","vol":"50"}"""
+        var currentRemoteTrackId = 1L
+
+        val transport = RecordingTransport(
+            getHandler = { url ->
+                if (url.contains("getPlayerStatusEx")) 200 to statusJson else 200 to "OK"
+            },
+            postSoapHandler = { _, action, _ ->
+                if (action.endsWith("#GetPositionInfo")) {
+                    200 to "<TrackURI>http://127.0.0.1:8080/track/${currentRemoteTrackId}.flac</TrackURI><RelTime>00:00:02</RelTime>"
+                } else {
+                    200 to "<ok/>"
+                }
+            }
+        )
+        val controller = WiimOutputController(
+            context = context,
+            device = linkPlayDevice(),
+            transport = transport
+        ).apply {
+            enableAutoPollingForTest = false
+            clockMs = { nowMs }
+        }
+
+        assertTrue(controller.takeOver(tracks, startIndex = 0, startPositionMs = 0L, playWhenReady = true))
+        transport.soapBodies.clear()
+        transport.soapActions.clear()
+
+        // First poll near end of Track 1 records position 175s (Track 1 still active)
+        nowMs += 5_000L
+        assertTrue(controller.pollOnce())
+        assertEquals(0, controller.currentTrackIndex.value)
+
+        // WiiM transitions gaplessly to Track 2 via SetNextAVTransportURI; curpos resets to 2s
+        nowMs += 5_000L
+        statusJson = """{"status":"play","curpos":"2000","vol":"50"}"""
+        currentRemoteTrackId = 2L
+        assertTrue(controller.pollOnce())
+
+        assertEquals(1, controller.currentTrackIndex.value)
+        assertEquals("Track Two", controller.currentTitle.value)
+        assertTrue(transport.soapBodies.any { it.contains("<NextURI>") && it.contains("/track/3.flac</NextURI>") })
+
+        // Advance through Track 2 -> Track 3; final track clears SetNextAVTransportURI
+        transport.soapBodies.clear()
+        nowMs += 10_000L
+        statusJson = """{"status":"play","curpos":"195000","vol":"50"}"""
+        assertTrue(controller.pollOnce())
+
+        nowMs += 5_000L
+        statusJson = """{"status":"play","curpos":"1500","vol":"50"}"""
+        currentRemoteTrackId = 3L
+        assertTrue(controller.pollOnce())
+
+        assertEquals(2, controller.currentTrackIndex.value)
+        assertEquals("Track Three", controller.currentTitle.value)
+        assertTrue(transport.soapBodies.any { it.contains("<NextURI></NextURI>") })
+
+        controller.release()
+    }
+
+    @Test
+    fun `pollOnce detects unexpected single-track loop wraparound at track end and forces queue advance`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val tracks = listOf(
+            TrackInfo(1L, "Track One", "Artist A", "Album X", 30_000L, 1, null, null, 10L),
+            TrackInfo(2L, "Track Two", "Artist A", "Album X", 40_000L, 2, null, null, 10L)
+        )
+        var nowMs = 10_000L
+        var statusJson = """{"status":"play","curpos":"27000","vol":"50"}"""
+
+        val transport = RecordingTransport(
+            getHandler = { url ->
+                if (url.contains("getPlayerStatusEx")) 200 to statusJson else 200 to "OK"
+            },
+            postSoapHandler = { _, action, _ ->
+                if (action.endsWith("#GetPositionInfo")) {
+                    // Speaker looped the same track URI back to 0:01 instead of advancing
+                    200 to "<TrackURI>http://127.0.0.1:8080/track/1.flac</TrackURI><RelTime>00:00:01</RelTime>"
+                } else {
+                    200 to "<ok/>"
+                }
+            }
+        )
+        val controller = WiimOutputController(
+            context = context,
+            device = linkPlayDevice(),
+            transport = transport
+        ).apply {
+            enableAutoPollingForTest = false
+            clockMs = { nowMs }
+        }
+
+        assertTrue(controller.takeOver(tracks, startIndex = 0, startPositionMs = 0L, playWhenReady = true))
+        nowMs += 10_000L
+        assertTrue(controller.pollOnce()) // observes curpos=27s on Track 1
+
+        transport.soapBodies.clear()
+        nowMs += 5_000L
+        statusJson = """{"status":"play","curpos":"1000","vol":"50"}"""
+        assertTrue(controller.pollOnce())
+
+        assertEquals(1, controller.currentTrackIndex.value)
+        assertEquals("Track Two", controller.currentTitle.value)
+        assertTrue(transport.soapBodies.any { it.contains("<CurrentURI>") && it.contains("/track/2.flac</CurrentURI>") })
+
+        controller.release()
+    }
+
+    @Test
+    fun `playback WakeLock and WifiLock are acquired while playing and released on pause and release`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val remoteStatus = java.util.concurrent.atomic.AtomicReference("play")
+        val transport = RecordingTransport(
+            getHandler = { 200 to """{"status":"${remoteStatus.get()}","curpos":"1000","vol":"50"}""" },
+            postSoapHandler = { _, action, _ ->
+                when {
+                    action.endsWith("#Pause") -> remoteStatus.set("pause")
+                    action.endsWith("#Play") -> remoteStatus.set("play")
+                }
+                200 to "<ok/>"
+            }
+        )
+        val controller = WiimOutputController(
+            context = context,
+            device = linkPlayDevice(),
+            transport = transport
+        ).apply {
+            enableAutoPollingForTest = false
+        }
+
+        assertTrue(controller.takeOver(sampleTracks(), startIndex = 0, startPositionMs = 0L, playWhenReady = true))
+        assertTrue(controller.isWakeLockHeldForTest())
+        assertTrue(controller.isWifiLockHeldForTest())
+
+        controller.pause()
+        assertFalse(controller.isWakeLockHeldForTest())
+        assertFalse(controller.isWifiLockHeldForTest())
+
+        controller.play()
+        assertTrue(controller.isWakeLockHeldForTest())
+        assertTrue(controller.isWifiLockHeldForTest())
+
+        controller.release()
+        assertFalse(controller.isWakeLockHeldForTest())
+        assertFalse(controller.isWifiLockHeldForTest())
     }
 }

@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.PowerManager
 import androidx.media3.common.Player
 import com.bitperfect.core.output.OutputDevice
 import com.bitperfect.core.output.TrackInfo
@@ -14,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.Inet4Address
@@ -103,8 +106,15 @@ open class WiimOutputController(
     companion object {
         private const val TAG = "WiimOutputController"
         private const val POLL_INTERVAL_MS = 1000L
-        private const val MAX_CONSECUTIVE_POLL_FAILURES = 3
+        private const val MAX_CONSECUTIVE_POLL_FAILURES = 6
+        private const val TRACK_URI_PROBE_INTERVAL_MS = 4000L
         private const val CURPOS_MICROSECONDS_THRESHOLD_MS = 10L * 3600L * 1000L
+
+        internal const val LINKPLAY_LOOP_MODE_LOOP_ALL = 0
+        internal const val LINKPLAY_LOOP_MODE_SINGLE_LOOP = 1
+        internal const val LINKPLAY_LOOP_MODE_SHUFFLE_LOOP = 2
+        internal const val LINKPLAY_LOOP_MODE_SHUFFLE_NO_LOOP = 3
+        internal const val LINKPLAY_LOOP_MODE_NORMAL = 4
 
         internal fun decodeHexString(hex: String?): String? {
             if (hex.isNullOrBlank()) return null
@@ -155,17 +165,23 @@ open class WiimOutputController(
         }
 
         /**
-         * LinkPlay loopmode values:
-         * 0 = normal sequence, 1 = loop all, 2 = repeat one, 3 = shuffle + loop, 4 = shuffle
+         * WiiM / LinkPlay loopmode values:
+         * 0 = loop all, 1 = single repeat, 2 = shuffle + loop, 3 = shuffle (no loop), 4 = normal (no shuffle, no loop)
          */
         internal fun toLinkPlayLoopMode(shuffleEnabled: Boolean, repeatMode: Int): Int {
             return when {
-                repeatMode == Player.REPEAT_MODE_ONE -> 2
-                shuffleEnabled && repeatMode == Player.REPEAT_MODE_ALL -> 3
-                shuffleEnabled -> 4
-                repeatMode == Player.REPEAT_MODE_ALL -> 1
-                else -> 0
+                repeatMode == Player.REPEAT_MODE_ONE -> LINKPLAY_LOOP_MODE_SINGLE_LOOP
+                shuffleEnabled && repeatMode == Player.REPEAT_MODE_ALL -> LINKPLAY_LOOP_MODE_SHUFFLE_LOOP
+                shuffleEnabled -> LINKPLAY_LOOP_MODE_SHUFFLE_NO_LOOP
+                repeatMode == Player.REPEAT_MODE_ALL -> LINKPLAY_LOOP_MODE_LOOP_ALL
+                else -> LINKPLAY_LOOP_MODE_NORMAL
             }
+        }
+
+        internal fun extractTrackIdFromUri(uri: String?): Long? {
+            if (uri.isNullOrBlank()) return null
+            val match = Regex("/track/(-?\\d+)\\.[A-Za-z0-9]+").find(uri) ?: return null
+            return match.groupValues.getOrNull(1)?.toLongOrNull()
         }
 
         internal fun formatHhMmSs(ms: Long): String {
@@ -189,6 +205,11 @@ open class WiimOutputController(
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private var pollingJob: Job? = null
+    private val immediatePollTrigger = Channel<Unit>(Channel.CONFLATED)
+
+    private val lockSync = Any()
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     @Volatile
     private var httpServer: FlacHttpServer? = null
@@ -206,10 +227,32 @@ open class WiimOutputController(
     private var observedRemotePlayingForCurrentTrack = false
 
     @Volatile
+    private var queuedNextTrackIndex: Int? = null
+
+    @Volatile
+    private var lastObservedTrackPosMs: Long = 0L
+
+    @Volatile
+    private var lastTrackTransitionTimeMs: Long = 0L
+
+    @Volatile
+    private var lastTrackUriProbeMs: Long = 0L
+
+    @Volatile
+    private var correctedLoopModeForCurrentTrack: Boolean = false
+
+    @Volatile
     private var lastLoggedTransportState: String? = null
 
     @Volatile
     private var pendingSeekPositionMs: Long? = null
+
+    internal var clockMs: () -> Long = { System.currentTimeMillis() }
+
+    internal var enableAutoPollingForTest: Boolean = true
+
+    @Volatile
+    private var pauseGuardUntilMs: Long = 0L
 
     @Volatile
     private var seekGuardTargetMs: Long = 0L
@@ -327,8 +370,10 @@ open class WiimOutputController(
                 )
 
                 if (commandSuccess && device.supportsLinkPlay) {
+                    // Single-URI AVTransport mode manages repeat/shuffle on Android;
+                    // keep the speaker itself in non-looping normal mode (4) so it never loops a single track URI.
                     sendLinkPlayCommand(
-                        "setPlayerCmd:loopmode:${toLinkPlayLoopMode(shuffleModeEnabled, repeatMode)}"
+                        "setPlayerCmd:loopmode:${LINKPLAY_LOOP_MODE_NORMAL}"
                     )
                 }
 
@@ -348,10 +393,16 @@ open class WiimOutputController(
         }
 
         if (!serverStarted) {
+            releasePlaybackLocks()
             return false
         }
 
         _isPlaying.value = playWhenReady
+        if (playWhenReady) {
+            acquirePlaybackLocks()
+        } else {
+            releasePlaybackLocks()
+        }
         startPolling()
         return true
     }
@@ -371,13 +422,19 @@ open class WiimOutputController(
         val didl = buildDidlMetadata(track, localHostIp, port, trackUrl)
         observedRemotePlayingForCurrentTrack = false
         usingSingleUriMode = true
+        queuedNextTrackIndex = null
+        lastObservedTrackPosMs = startPositionMs.coerceAtLeast(0L)
+        lastTrackTransitionTimeMs = clockMs()
+        lastTrackUriProbeMs = 0L
+        correctedLoopModeForCurrentTrack = false
         lastLoggedTransportState = null
+        pauseGuardUntilMs = 0L
         cancelDeferredSeek()
 
         if (startPositionMs > 0L) {
             pendingSeekPositionMs = startPositionMs
             seekGuardTargetMs = startPositionMs
-            seekGuardUntilMs = System.currentTimeMillis() + 8000L
+            seekGuardUntilMs = clockMs() + 8000L
             _positionMs.value = startPositionMs
         } else {
             pendingSeekPositionMs = null
@@ -502,7 +559,7 @@ open class WiimOutputController(
                 if (pendingSeekPositionMs == generationMs) {
                     pendingSeekPositionMs = null
                 }
-                seekGuardUntilMs = System.currentTimeMillis() + 2000L
+                seekGuardUntilMs = clockMs() + 2000L
             }
         }
     }
@@ -584,8 +641,26 @@ open class WiimOutputController(
     }
 
     private fun queueNextUriBestEffort(tracks: List<TrackInfo>, currentIndex: Int, port: Int) {
-        val nextIdx = resolveNextTrackIndex(tracks, currentIndex) ?: return
-        val nextTrack = tracks.getOrNull(nextIdx) ?: return
+        val nextIdx = resolveNextTrackIndex(tracks, currentIndex)
+        if (nextIdx == null) {
+            queuedNextTrackIndex = null
+            val cleared = sendSoapAction(
+                serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                controlUrl = device.avTransportControlUrl,
+                action = "SetNextAVTransportURI",
+                body = """
+                    <InstanceID>0</InstanceID>
+                    <NextURI></NextURI>
+                    <NextURIMetaData></NextURIMetaData>
+                """.trimIndent()
+            )
+            AppLogger.d(TAG, "SetNextAVTransportURI cleared (end of queue) -> ok=$cleared")
+            return
+        }
+        val nextTrack = tracks.getOrNull(nextIdx) ?: run {
+            queuedNextTrackIndex = null
+            return
+        }
         val nextUrl = "http://$localHostIp:$port/track/${nextTrack.id}.flac"
         val nextDidl = buildDidlMetadata(nextTrack, localHostIp, port, nextUrl)
         val ok = sendSoapAction(
@@ -598,6 +673,7 @@ open class WiimOutputController(
                 <NextURIMetaData>${escapeXml(nextDidl)}</NextURIMetaData>
             """.trimIndent()
         )
+        queuedNextTrackIndex = if (ok) nextIdx else null
         AppLogger.d(TAG, "SetNextAVTransportURI idx=$nextIdx ('${nextTrack.title}') -> ok=$ok")
     }
 
@@ -627,7 +703,9 @@ open class WiimOutputController(
     }
 
     override suspend fun play() {
+        pauseGuardUntilMs = 0L
         _isPlaying.value = true
+        acquirePlaybackLocks()
         val pendingTarget = pendingSeekPositionMs
         withContext(Dispatchers.IO) {
             val upnpOk = sendSoapAction(
@@ -646,7 +724,9 @@ open class WiimOutputController(
     }
 
     override suspend fun pause() {
+        pauseGuardUntilMs = clockMs() + 1500L
         _isPlaying.value = false
+        releasePlaybackLocks()
         withContext(Dispatchers.IO) {
             val upnpOk = sendSoapAction(
                 serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
@@ -661,7 +741,15 @@ open class WiimOutputController(
     }
 
     fun optimisticallySetPlaying(playing: Boolean) {
-        _isPlaying.value = playing
+        if (playing) {
+            pauseGuardUntilMs = 0L
+            _isPlaying.value = true
+            acquirePlaybackLocks()
+        } else {
+            pauseGuardUntilMs = clockMs() + 1500L
+            _isPlaying.value = false
+            releasePlaybackLocks()
+        }
     }
 
     override suspend fun seekTo(positionMs: Long) {
@@ -669,7 +757,8 @@ open class WiimOutputController(
         pendingSeekPositionMs = null
         cancelDeferredSeek()
         seekGuardTargetMs = targetMs
-        seekGuardUntilMs = System.currentTimeMillis() + 3000L
+        seekGuardUntilMs = clockMs() + 3000L
+        lastObservedTrackPosMs = targetMs
         _positionMs.value = targetMs
         withContext(Dispatchers.IO) {
             sendSeekWithFallback(targetMs)
@@ -764,7 +853,8 @@ open class WiimOutputController(
         _shuffleModeEnabled.value = enabled
         withContext(Dispatchers.IO) {
             if (device.supportsLinkPlay) {
-                sendLinkPlayCommand("setPlayerCmd:loopmode:${toLinkPlayLoopMode(enabled, _repeatMode.value)}")
+                val mode = if (usingSingleUriMode) LINKPLAY_LOOP_MODE_NORMAL else toLinkPlayLoopMode(enabled, _repeatMode.value)
+                sendLinkPlayCommand("setPlayerCmd:loopmode:$mode")
             }
         }
     }
@@ -773,7 +863,8 @@ open class WiimOutputController(
         _repeatMode.value = repeatMode
         withContext(Dispatchers.IO) {
             if (device.supportsLinkPlay) {
-                sendLinkPlayCommand("setPlayerCmd:loopmode:${toLinkPlayLoopMode(_shuffleModeEnabled.value, repeatMode)}")
+                val mode = if (usingSingleUriMode) LINKPLAY_LOOP_MODE_NORMAL else toLinkPlayLoopMode(_shuffleModeEnabled.value, repeatMode)
+                sendLinkPlayCommand("setPlayerCmd:loopmode:$mode")
             }
             val srv = httpServer ?: return@withContext
             val port = srv.listeningPort
@@ -830,6 +921,7 @@ open class WiimOutputController(
         AppLogger.i(TAG, "Releasing controller for '${device.friendlyName}'")
         cancelDeferredSeek()
         stopPolling()
+        releasePlaybackLocks()
         withContext(Dispatchers.IO) {
             val stopped = sendSoapAction(
                 serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
@@ -846,8 +938,74 @@ open class WiimOutputController(
         scope.cancel()
     }
 
+    private fun acquirePlaybackLocks() {
+        synchronized(lockSync) {
+            if (released) return
+            try {
+                if (wakeLock == null) {
+                    val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CDPocket::WiimCastWakeLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wakeLock?.isHeld == false) {
+                    wakeLock?.acquire()
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                if (wifiLock == null) {
+                    val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    @Suppress("DEPRECATION")
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm?.createWifiLock(mode, "CDPocket::WiimCastWifiLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wifiLock?.isHeld == false) {
+                    wifiLock?.acquire()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun releasePlaybackLocks() {
+        synchronized(lockSync) {
+            try {
+                if (wakeLock?.isHeld == true) {
+                    wakeLock?.release()
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                if (wifiLock?.isHeld == true) {
+                    wifiLock?.release()
+                }
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    internal fun isWakeLockHeldForTest(): Boolean = synchronized(lockSync) {
+        wakeLock?.isHeld == true
+    }
+
+    internal fun isWifiLockHeldForTest(): Boolean = synchronized(lockSync) {
+        wifiLock?.isHeld == true
+    }
+
+    open fun triggerImmediatePoll() {
+        if (released) return
+        immediatePollTrigger.trySend(Unit)
+    }
+
     internal fun startPolling() {
-        if (pollingJob?.isActive == true || released) return
+        if (!enableAutoPollingForTest || pollingJob?.isActive == true || released) return
         pollingJob = scope.launch {
             var consecutiveFailures = 0
             while (isActive && !released) {
@@ -862,6 +1020,7 @@ open class WiimOutputController(
                     )
                     if (consecutiveFailures >= MAX_CONSECUTIVE_POLL_FAILURES && !connectionLostNotified) {
                         connectionLostNotified = true
+                        releasePlaybackLocks()
                         AppLogger.w(TAG, "Lost connection to ${device.friendlyName} after $consecutiveFailures failed polls")
                         withContext(Dispatchers.Main) {
                             onConnectionLost()
@@ -869,7 +1028,9 @@ open class WiimOutputController(
                         break
                     }
                 }
-                delay(POLL_INTERVAL_MS)
+                withTimeoutOrNull(POLL_INTERVAL_MS) {
+                    immediatePollTrigger.receive()
+                }
             }
         }
     }
@@ -899,19 +1060,38 @@ open class WiimOutputController(
                 )
             }
 
-            if (statusStr.equals("play", ignoreCase = true) || statusStr.equals("playing", ignoreCase = true)) {
-                observedRemotePlayingForCurrentTrack = true
-                _isPlaying.value = true
-            } else if (statusStr.equals("pause", ignoreCase = true) || statusStr.equals("paused", ignoreCase = true)) {
-                _isPlaying.value = false
-            } else if (statusStr.equals("stop", ignoreCase = true) || statusStr.equals("stopped", ignoreCase = true)) {
-                handleRemoteStopped()
+            if (usingSingleUriMode && json.has("loop")) {
+                val reportedLoop = json.optString("loop").toIntOrNull() ?: json.optInt("loop", -1)
+                if (reportedLoop in 0..2 && !correctedLoopModeForCurrentTrack) {
+                    correctedLoopModeForCurrentTrack = true
+                    AppLogger.i(TAG, "Speaker '${device.friendlyName}' reported loop=$reportedLoop in single-URI mode; resetting to normal=$LINKPLAY_LOOP_MODE_NORMAL")
+                    sendLinkPlayCommand("setPlayerCmd:loopmode:$LINKPLAY_LOOP_MODE_NORMAL")
+                }
             }
 
+            if (statusStr.equals("play", ignoreCase = true) || statusStr.equals("playing", ignoreCase = true)) {
+                if (clockMs() >= pauseGuardUntilMs) {
+                    observedRemotePlayingForCurrentTrack = true
+                    _isPlaying.value = true
+                    acquirePlaybackLocks()
+                }
+            } else if (statusStr.equals("pause", ignoreCase = true) || statusStr.equals("paused", ignoreCase = true)) {
+                pauseGuardUntilMs = 0L
+                _isPlaying.value = false
+                releasePlaybackLocks()
+            } else if (statusStr.equals("stop", ignoreCase = true) || statusStr.equals("stopped", ignoreCase = true)) {
+                pauseGuardUntilMs = 0L
+                handleRemoteStopped()
+                return true
+            }
+
+            val prevObservedPos = lastObservedTrackPosMs
             if (json.has("curpos")) {
                 val rawPos = json.optString("curpos").toLongOrNull() ?: json.optLong("curpos", -1L)
                 if (rawPos >= 0L) {
-                    applyPolledPositionMs(normalizeCurposMs(rawPos))
+                    val normalizedPos = normalizeCurposMs(rawPos)
+                    applyPolledPositionMs(normalizedPos)
+                    lastObservedTrackPosMs = _positionMs.value
                 }
             }
 
@@ -932,14 +1112,26 @@ open class WiimOutputController(
                 }
             }
 
-            decodeHexString(json.optString("Title"))?.takeIf { !isLikelyRawTrackUrl(it) }?.let {
-                _currentTitle.value = it
+            val decodedTitle = decodeHexString(json.optString("Title"))?.takeIf { !isLikelyRawTrackUrl(it) }
+            val decodedArtist = decodeHexString(json.optString("Artist"))?.takeIf { !isLikelyRawTrackUrl(it) }
+            val decodedAlbum = decodeHexString(json.optString("Album"))?.takeIf { !isLikelyRawTrackUrl(it) }
+
+            val tracksSnapshot = _tracks.value
+            val advancedThisPoll = if (usingSingleUriMode && _isPlaying.value && tracksSnapshot.isNotEmpty()) {
+                checkAndSyncRemoteTrackTransition(
+                    tracks = tracksSnapshot,
+                    prevObservedPos = prevObservedPos,
+                    decodedTitle = decodedTitle,
+                    posXmlFromUpnp = null
+                )
+            } else {
+                false
             }
-            decodeHexString(json.optString("Artist"))?.takeIf { !isLikelyRawTrackUrl(it) }?.let {
-                _currentArtist.value = it
-            }
-            decodeHexString(json.optString("Album"))?.takeIf { !isLikelyRawTrackUrl(it) }?.let {
-                _currentAlbum.value = it
+
+            if (!advancedThisPoll) {
+                decodedTitle?.let { _currentTitle.value = it }
+                decodedArtist?.let { _currentArtist.value = it }
+                decodedAlbum?.let { _currentAlbum.value = it }
             }
             true
         } catch (e: Exception) {
@@ -956,7 +1148,12 @@ open class WiimOutputController(
             body = "<InstanceID>0</InstanceID>"
         ) ?: return false
 
-        parseRelTimeFromSoap(posXml)?.let { applyPolledPositionMs(it) }
+        val prevObservedPos = lastObservedTrackPosMs
+        val parsedRelTime = parseRelTimeFromSoap(posXml)
+        parsedRelTime?.let {
+            applyPolledPositionMs(it)
+            lastObservedTrackPosMs = _positionMs.value
+        }
 
         val transportXml = sendSoapActionWithResponse(
             serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
@@ -972,14 +1169,163 @@ open class WiimOutputController(
             }
             when (state) {
                 "PLAYING" -> {
-                    observedRemotePlayingForCurrentTrack = true
-                    _isPlaying.value = true
+                    if (clockMs() >= pauseGuardUntilMs) {
+                        observedRemotePlayingForCurrentTrack = true
+                        _isPlaying.value = true
+                        acquirePlaybackLocks()
+                    }
+                    val tracksSnapshot = _tracks.value
+                    if (usingSingleUriMode && tracksSnapshot.isNotEmpty()) {
+                        checkAndSyncRemoteTrackTransition(
+                            tracks = tracksSnapshot,
+                            prevObservedPos = prevObservedPos,
+                            decodedTitle = null,
+                            posXmlFromUpnp = posXml
+                        )
+                    }
                 }
-                "PAUSED_PLAYBACK" -> _isPlaying.value = false
-                "STOPPED" -> handleRemoteStopped()
+                "PAUSED_PLAYBACK" -> {
+                    pauseGuardUntilMs = 0L
+                    _isPlaying.value = false
+                    releasePlaybackLocks()
+                }
+                "STOPPED" -> {
+                    pauseGuardUntilMs = 0L
+                    handleRemoteStopped()
+                }
             }
         }
         return true
+    }
+
+    private fun checkAndSyncRemoteTrackTransition(
+        tracks: List<TrackInfo>,
+        prevObservedPos: Long,
+        decodedTitle: String?,
+        posXmlFromUpnp: String?
+    ): Boolean {
+        val curIndex = _currentTrackIndex.value
+        val curTrack = tracks.getOrNull(curIndex) ?: return false
+        val queuedIdx = queuedNextTrackIndex
+        val queuedTrack = queuedIdx?.let { tracks.getOrNull(it) }
+        val now = clockMs()
+        val posMs = _positionMs.value
+        val notSeeking = pendingSeekPositionMs == null && now >= seekGuardUntilMs
+
+        val titleChangedToQueued = decodedTitle != null &&
+            queuedTrack != null &&
+            !decodedTitle.equals(curTrack.title, ignoreCase = true) &&
+            decodedTitle.equals(queuedTrack.title, ignoreCase = true)
+
+        val posWrappedBack = notSeeking &&
+            (now - lastTrackTransitionTimeMs) >= 5_000L &&
+            (
+                (prevObservedPos >= 15_000L && posMs in 0L..10_000L) ||
+                    (curTrack.durationMs in 1L..19_999L &&
+                        prevObservedPos >= (curTrack.durationMs / 2L).coerceAtLeast(3_000L) &&
+                        posMs < 3_000L)
+                )
+
+        val nearOrPastDuration = queuedIdx != null &&
+            curTrack.durationMs > 0L &&
+            prevObservedPos >= (curTrack.durationMs - 8_000L).coerceAtLeast(10_000L) &&
+            (now - lastTrackUriProbeMs) >= 1_500L
+
+        val periodicProbeDue = queuedIdx != null &&
+            (now - lastTrackUriProbeMs) >= TRACK_URI_PROBE_INTERVAL_MS &&
+            (now - lastTrackTransitionTimeMs) >= TRACK_URI_PROBE_INTERVAL_MS
+
+        val posXml = when {
+            posXmlFromUpnp != null -> posXmlFromUpnp
+            titleChangedToQueued || posWrappedBack || nearOrPastDuration || periodicProbeDue -> {
+                lastTrackUriProbeMs = now
+                sendSoapActionWithResponse(
+                    serviceUrn = "urn:schemas-upnp-org:service:AVTransport:1",
+                    controlUrl = device.avTransportControlUrl,
+                    action = "GetPositionInfo",
+                    body = "<InstanceID>0</InstanceID>"
+                )
+            }
+            else -> null
+        }
+
+        val remoteTrackId = posXml?.let { extractTrackIdFromUri(parseTrackUriFromSoap(it)) }
+        if (remoteTrackId != null && remoteTrackId != curTrack.id) {
+            val matchedIdx = when {
+                queuedTrack != null && queuedTrack.id == remoteTrackId -> queuedIdx
+                else -> findMatchingTrackIndex(tracks, remoteTrackId, curIndex)
+            }
+            if (matchedIdx != null) {
+                advanceToGaplessNextTrack(tracks, matchedIdx, posMs)
+                return true
+            }
+        }
+
+        if (remoteTrackId == null && titleChangedToQueued) {
+            queuedIdx?.let {
+                advanceToGaplessNextTrack(tracks, it, posMs)
+                return true
+            }
+        }
+
+        val wrappedAtTrackEnd = posWrappedBack &&
+            (now - lastTrackTransitionTimeMs) >= 8_000L &&
+            (curTrack.durationMs <= 0L || prevObservedPos >= (curTrack.durationMs - 15_000L).coerceAtLeast(15_000L))
+
+        if (wrappedAtTrackEnd && (remoteTrackId == null || remoteTrackId == curTrack.id)) {
+            if (_repeatMode.value == Player.REPEAT_MODE_ONE) {
+                lastTrackTransitionTimeMs = now
+                lastObservedTrackPosMs = posMs
+                val port = httpServer?.listeningPort ?: -1
+                if (port > 0) {
+                    queueNextUriBestEffort(tracks, curIndex, port)
+                }
+                return false
+            }
+            AppLogger.w(
+                TAG,
+                "Detected unexpected track loop/restart on '${device.friendlyName}' for '${curTrack.title}' ($prevObservedPos -> $posMs); advancing queue"
+            )
+            handleRemoteStopped()
+            return true
+        }
+
+        return false
+    }
+
+    private fun findMatchingTrackIndex(tracks: List<TrackInfo>, trackId: Long, currentIndex: Int): Int? {
+        val nextCandidate = currentIndex + 1
+        if (nextCandidate in tracks.indices && tracks[nextCandidate].id == trackId) {
+            return nextCandidate
+        }
+        val idx = tracks.indexOfFirst { it.id == trackId }
+        return if (idx >= 0) idx else null
+    }
+
+    private fun advanceToGaplessNextTrack(
+        tracks: List<TrackInfo>,
+        nextIdx: Int,
+        observedPositionMs: Long
+    ) {
+        val nextTrack = tracks.getOrNull(nextIdx) ?: return
+        val clampedPos = observedPositionMs.coerceAtLeast(0L)
+        AppLogger.i(TAG, "Gapless transition detected on '${device.friendlyName}': index=${_currentTrackIndex.value} -> $nextIdx ('${nextTrack.title}')")
+        _currentTrackIndex.value = nextIdx
+        _positionMs.value = clampedPos
+        _currentTitle.value = nextTrack.title
+        _currentArtist.value = nextTrack.artist
+        _currentAlbum.value = nextTrack.albumTitle
+        observedRemotePlayingForCurrentTrack = true
+        lastObservedTrackPosMs = clampedPos
+        lastTrackTransitionTimeMs = clockMs()
+        lastTrackUriProbeMs = lastTrackTransitionTimeMs
+        correctedLoopModeForCurrentTrack = false
+        queuedNextTrackIndex = null
+
+        val port = httpServer?.listeningPort ?: -1
+        if (port > 0) {
+            queueNextUriBestEffort(tracks, nextIdx, port)
+        }
     }
 
     private fun applyPolledPositionMs(normalizedPosMs: Long) {
@@ -992,7 +1338,7 @@ open class WiimOutputController(
             return
         }
 
-        val now = System.currentTimeMillis()
+        val now = clockMs()
         if (now < seekGuardUntilMs) {
             if (kotlin.math.abs(normalizedPosMs - seekGuardTargetMs) > 4000L) {
                 return
@@ -1022,7 +1368,9 @@ open class WiimOutputController(
             startPlaybackAtIndex(currentList, nextIdx, 0L, playWhenReady = true)
         } else {
             AppLogger.i(TAG, "Queue ended on '${device.friendlyName}'")
+            queuedNextTrackIndex = null
             _isPlaying.value = false
+            releasePlaybackLocks()
         }
     }
 
@@ -1035,6 +1383,12 @@ open class WiimOutputController(
         val match = Regex("<RelTime>(\\d{2}):(\\d{2}):(\\d{2})</RelTime>").find(xml) ?: return null
         val (h, m, s) = match.destructured
         return ((h.toLong() * 3600L) + (m.toLong() * 60L) + s.toLong()) * 1000L
+    }
+
+    private fun parseTrackUriFromSoap(xml: String): String? {
+        val match = Regex("<TrackURI>([^<]*)</TrackURI>", RegexOption.IGNORE_CASE).find(xml)
+            ?: return null
+        return match.groupValues.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }
     }
 
     private fun parseTransportStateFromSoap(xml: String): String? {
